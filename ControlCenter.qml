@@ -376,6 +376,8 @@ Panel {
   readonly property string lsCliScript: pluginDir + "/scripts/localsend_drop.py"
   property bool lsRunning: false
   property bool lsAutostart: false
+  property bool lsWantRunning: false
+  property bool lsUserStopped: false
   property string lsAlias: ""
   property string lsIp: ""
   property int lsPort: 53317
@@ -458,7 +460,13 @@ Panel {
       var data = JSON.parse(String(raw || "{}"))
       if (!data || typeof data !== "object") return
       root.lsRunning = !!data.running
-      if (data.autostart !== undefined) root.lsAutostart = !!data.autostart
+      if (data.autostart !== undefined) {
+        root.lsAutostart = !!data.autostart
+        if (root.lsAutostart && !root.lsRunning && !root.lsUserStopped && !root.lsWantRunning) {
+          root.lsWantRunning = true
+          lsStartSettleTimer.restart()
+        }
+      }
       root.lsAlias = String(data.alias || "")
       root.lsIp = String(data.ip || "")
       root.lsPort = Number(data.port || 53317)
@@ -519,7 +527,18 @@ Panel {
     lsActionProc.running = true
   }
 
-  function toggleLocalSend() { runLocalSendCli(["toggle"]) }
+  function toggleLocalSend() {
+    if (root.lsRunning || lsDaemonProc.running || root.lsWantRunning) {
+      root.lsUserStopped = true
+      root.lsWantRunning = false
+      root.lsRunning = false
+      runLocalSendCli(["off"])
+    } else {
+      root.lsUserStopped = false
+      root.lsWantRunning = true
+      lsStartSettleTimer.restart()
+    }
+  }
   function scanLocalSend() { runLocalSendCli(["scan"]) }
   function toggleLsAutostart() { runLocalSendCli(["autostart", "toggle"]) }
   function toggleLsAutoAcceptAll() { runLocalSendCli(["set-auto-accept", "toggle"]) }
@@ -2030,6 +2049,22 @@ Panel {
         if (saRaw === "yes" || saRaw === "no") root.stayAwake = (saRaw === "yes")
       }
     }
+  }
+
+  Process {
+    id: lsDaemonProc
+    command: ["/usr/bin/python3", root.lsCliScript, "daemon"]
+    running: root.lsWantRunning
+    onRunningChanged: {
+      if (!running && root.lsRunning) root.refreshLocalSend()
+    }
+  }
+
+  Timer {
+    id: lsStartSettleTimer
+    interval: 450
+    repeat: false
+    onTriggered: root.refreshLocalSend()
   }
 
   Process {

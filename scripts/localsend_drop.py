@@ -12,6 +12,7 @@ localsend-drop: Lightweight LocalSend v2.1 daemon & CLI for Omarchy Linux.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import html
 import http.client
@@ -61,8 +62,8 @@ else:
     RUNTIME_DIR = STATE_DIR / "runtime"
 STATE_FILE = RUNTIME_DIR / "state.json"
 CTL_SOCKET = RUNTIME_DIR / "ctl.sock"
+LOCK_FILE = RUNTIME_DIR / "daemon.lock"
 
-SERVICE_NAME = "localsend-drop.service"
 MAX_PENDING_PROMPTS = 4
 MAX_ACTIVE_SESSIONS = 16
 MAX_FILES_PER_SESSION = 500
@@ -109,6 +110,7 @@ def default_config() -> dict[str, Any]:
         "deviceType": "desktop",
         "port": DEFAULT_PORT,
         "saveDir": str(Path.home() / "Downloads"),
+        "autostart": False,
         "autoAcceptAll": False,
         "copyTextToClipboard": True,
         "remembered": [],
@@ -1064,6 +1066,11 @@ class LocalSendDaemon:
                     conn.sendall(b'{"ok":true}\n')
                 elif action == "ping":
                     conn.sendall(b'{"ok":true}\n')
+                elif action == "stop":
+                    conn.sendall(b'{"ok":true}\n')
+                    self.stop_event.set()
+                    if self.httpd:
+                        threading.Thread(target=self.httpd.shutdown, daemon=True).start()
                 else:
                     conn.sendall(b'{"ok":false,"error":"unknown"}\n')
             except Exception as exc:
@@ -1143,6 +1150,14 @@ class LocalSendDaemon:
             return "reject"
 
     def run(self) -> None:
+        ensure_dirs()
+        lock_fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(lock_fd)
+            return
+
         port = self.cfg["port"]
 
         def _handle_signal(signum: int, _frame: Any) -> None:
@@ -1162,6 +1177,7 @@ class LocalSendDaemon:
             self.error = f"Cannot bind TCP port {port}: {exc}"
             self.write_state()
             print(self.error, file=sys.stderr)
+            os.close(lock_fd)
             sys.exit(1)
 
         self.write_state()
@@ -1186,6 +1202,11 @@ class LocalSendDaemon:
             if self.httpd:
                 self.httpd.server_close()
             self.write_state()
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 MAX_CONCURRENT_HANDLERS = 32
@@ -1860,32 +1881,29 @@ def send_ctl(action: str) -> bool:
 
 
 def is_service_running() -> bool:
-    # First check control socket (works even if daemon was launched directly)
-    if send_ctl("ping"):
-        return True
-    try:
-        res = subprocess.run(
-            ["systemctl", "--user", "is-active", "--quiet", SERVICE_NAME],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-        )
-        return res.returncode == 0
-    except Exception:
-        return False
+    return send_ctl("ping")
 
 
 def is_autostart_enabled() -> bool:
-    try:
-        res = subprocess.run(
-            ["systemctl", "--user", "is-enabled", "--quiet", SERVICE_NAME],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-        )
-        return res.returncode == 0
-    except Exception:
-        return False
+    return bool(load_config().get("autostart", False))
+
+
+def _spawn_detached_daemon() -> None:
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "daemon"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _stop_running_daemon() -> None:
+    if send_ctl("stop"):
+        for _ in range(25):
+            if not send_ctl("ping"):
+                break
+            time.sleep(0.08)
 
 
 def get_status() -> dict[str, Any]:
@@ -2183,25 +2201,26 @@ def main(argv: list[str]) -> int:
         return 0
 
     if cmd == "on":
-        subprocess.run(["systemctl", "--user", "start", SERVICE_NAME], check=False)
-        for _ in range(20):
-            if send_ctl("ping"):
-                break
-            time.sleep(0.1)
+        if not is_service_running():
+            _spawn_detached_daemon()
+            for _ in range(25):
+                if send_ctl("ping"):
+                    break
+                time.sleep(0.1)
         print(json.dumps(get_status(), ensure_ascii=False))
         return 0
 
     if cmd == "off":
-        subprocess.run(["systemctl", "--user", "stop", SERVICE_NAME], check=False)
+        _stop_running_daemon()
         print(json.dumps(get_status(), ensure_ascii=False))
         return 0
 
     if cmd == "toggle":
         if is_service_running():
-            subprocess.run(["systemctl", "--user", "stop", SERVICE_NAME], check=False)
+            _stop_running_daemon()
         else:
-            subprocess.run(["systemctl", "--user", "start", SERVICE_NAME], check=False)
-            for _ in range(20):
+            _spawn_detached_daemon()
+            for _ in range(25):
                 if send_ctl("ping"):
                     break
                 time.sleep(0.1)
@@ -2210,10 +2229,12 @@ def main(argv: list[str]) -> int:
 
     if cmd == "autostart":
         val = (args[0] if args else "toggle").lower()
+        cfg = load_config()
         if val == "toggle":
-            val = "off" if is_autostart_enabled() else "on"
-        action = "enable" if val in ("on", "true", "1", "yes") else "disable"
-        subprocess.run(["systemctl", "--user", action, SERVICE_NAME], check=False)
+            cfg["autostart"] = not bool(cfg.get("autostart", False))
+        else:
+            cfg["autostart"] = val in ("on", "true", "1", "yes")
+        save_config(cfg)
         send_ctl("reload")
         print(json.dumps(get_status(), ensure_ascii=False))
         return 0
