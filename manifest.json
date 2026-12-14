@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "trikoo.control-center",
+  "name": "Control Center",
+  "version": "2.0.0",
+  "author": "Trikooo",
+  "license": "MIT",
+  "description": "macOS-inspired Control Center for Omarchy with live CPU/GPU telemetry, EDID-smart Display & HDR controls, smart Audio & USB DSP, full Wi-Fi inspector, Bluetooth, native LocalSend receiver/sender, and customizable layout.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "ControlCenter.qml"
+  },
+  "barWidget": {
+    "displayName": "Control Center",
+    "description": "Customizable Control Center with telemetry, Display/HDR, Audio/DSP, Wi-Fi inspector, Bluetooth, and LocalSend.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showMediaAlways": false,
+      "language": "auto"
+    },
+    "schema": [
+      {
+        "key": "showMediaAlways",
+        "type": "boolean",
+        "label": "Always show the media player card",
+        "description": "Keep the Now Playing card visible even when no MPRIS player is active.",
+        "defaultValue": false
+      },
+      {
+        "key": "language",
+        "type": "string",
+        "label": "Language",
+        "description": "Interface language: auto, en, ru, uk, de, es, fr or zh. \"auto\" follows the system locale.",
+        "defaultValue": "auto"
+      }
+    ]
+  }
+}

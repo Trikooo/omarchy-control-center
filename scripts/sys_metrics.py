@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""Zero-fork streaming system telemetry engine (NVML + /proc) for trikoo.control-center."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PREV_CPU_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "trikoo-cc-cpu.json"
+
+
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [
+        ("total", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+class NvmlReader:
+    def __init__(self) -> None:
+        self._lib = None
+        self._dev = ctypes.c_void_p()
+        self._name = ""
+        self._power_limit_w = 0
+        try:
+            lib = ctypes.CDLL("libnvidia-ml.so.1")
+            if lib.nvmlInit_v2() != 0:
+                return
+            if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(self._dev)) != 0:
+                return
+            buf = ctypes.create_string_buffer(96)
+            if lib.nvmlDeviceGetName(self._dev, buf, 96) == 0:
+                raw = buf.value.decode("utf-8", errors="ignore").strip()
+                self._name = raw.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
+            plim = ctypes.c_uint()
+            if lib.nvmlDeviceGetEnforcedPowerLimit(self._dev, ctypes.byref(plim)) == 0:
+                self._power_limit_w = int(round(plim.value / 1000.0))
+            self._lib = lib
+        except Exception:
+            self._lib = None
+
+    def read(self) -> dict:
+        if not self._lib:
+            return {
+                "available": False,
+                "name": "",
+                "percent": 0,
+                "temp": -1,
+                "vramUsedGb": 0.0,
+                "vramTotalGb": 0.0,
+                "vramPercent": 0,
+                "powerW": 0,
+                "powerLimitW": 0,
+                "clockMhz": 0,
+            }
+        try:
+            util = _NvmlUtilization()
+            gpu_pct = 0
+            if self._lib.nvmlDeviceGetUtilizationRates(self._dev, ctypes.byref(util)) == 0:
+                gpu_pct = max(0, min(100, int(util.gpu)))
+
+            temp_c = ctypes.c_uint()
+            temp_val = -1
+            if self._lib.nvmlDeviceGetTemperature(self._dev, 0, ctypes.byref(temp_c)) == 0:
+                temp_val = int(temp_c.value)
+
+            mem = _NvmlMemory()
+            v_used = 0.0
+            v_tot = 0.0
+            v_pct = 0
+            if self._lib.nvmlDeviceGetMemoryInfo(self._dev, ctypes.byref(mem)) == 0 and mem.total > 0:
+                v_used = round(mem.used / (1024.0 ** 3), 1)
+                v_tot = round(mem.total / (1024.0 ** 3), 1)
+                v_pct = max(0, min(100, int(round((mem.used / mem.total) * 100.0))))
+
+            pwr = ctypes.c_uint()
+            pwr_w = 0
+            if self._lib.nvmlDeviceGetPowerUsage(self._dev, ctypes.byref(pwr)) == 0:
+                pwr_w = int(round(pwr.value / 1000.0))
+
+            clk = ctypes.c_uint()
+            clk_mhz = 0
+            if self._lib.nvmlDeviceGetClockInfo(self._dev, 0, ctypes.byref(clk)) == 0:
+                clk_mhz = int(clk.value)
+
+            return {
+                "available": True,
+                "name": self._name,
+                "percent": gpu_pct,
+                "temp": temp_val,
+                "vramUsedGb": v_used,
+                "vramTotalGb": v_tot,
+                "vramPercent": v_pct,
+                "powerW": pwr_w,
+                "powerLimitW": self._power_limit_w,
+                "clockMhz": clk_mhz,
+            }
+        except Exception:
+            return {
+                "available": False,
+                "name": "",
+                "percent": 0,
+                "temp": -1,
+                "vramUsedGb": 0.0,
+                "vramTotalGb": 0.0,
+                "vramPercent": 0,
+                "powerW": 0,
+                "powerLimitW": 0,
+                "clockMhz": 0,
+            }
+
+
+def _find_cpu_temp_path() -> Path | None:
+    preferred = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz")
+    found: dict[str, Path] = {}
+    hwmon_root = Path("/sys/class/hwmon")
+    if not hwmon_root.exists():
+        return None
+    for hdir in hwmon_root.iterdir():
+        try:
+            name = (hdir / "name").read_text(encoding="utf-8").strip().lower()
+        except Exception:
+            continue
+        if name not in preferred:
+            continue
+        best: Path | None = None
+        for tfile in sorted(hdir.glob("temp*_input")):
+            lbl_file = tfile.with_name(tfile.name.replace("_input", "_label"))
+            lbl = ""
+            try:
+                lbl = lbl_file.read_text(encoding="utf-8").strip().lower()
+            except Exception:
+                pass
+            if "package" in lbl or "tctl" in lbl or "tdie" in lbl:
+                best = tfile
+                break
+            if best is None:
+                best = tfile
+        if best is not None:
+            found[name] = best
+    for key in preferred:
+        if key in found:
+            return found[key]
+    return None
+
+
+def _read_cpu_model() -> str:
+    try:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    raw = line.split(":", 1)[1].strip()
+                    for token in (
+                        "12th Gen ", "13th Gen ", "14th Gen ", "11th Gen ",
+                        "Intel(R) Core(TM) ", "AMD ", " Processor", "(R)", "(TM)",
+                    ):
+                        raw = raw.replace(token, "")
+                    return " ".join(raw.split())
+    except Exception:
+        pass
+    return ""
+
+
+_WHOLE_DISK_RE = re.compile(r"^(nvme\d+n\d+|sd[a-z]+|vd[a-z]+|mmcblk\d+)$")
+_SKIP_IFACE_PREFIXES = ("lo", "docker", "br-", "veth", "virbr", "podman")
+
+
+class TelemetrySampler:
+    def __init__(self) -> None:
+        self._nvml = NvmlReader()
+        self._cpu_temp_path = _find_cpu_temp_path()
+        self._cpu_model = _read_cpu_model()
+        self._freq_paths = sorted(Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpufreq/scaling_cur_freq"))
+        self._prev_cpu: dict[str, tuple[int, int]] = {}
+        self._prev_net: tuple[float, int, int] | None = None
+        self._prev_disk: tuple[float, int, int] | None = None
+        # Prime deltas once for streaming
+        self._read_cpu_raw()
+        self._read_net_raw()
+        self._read_disk_io_raw()
+
+    def _read_cpu_raw(self) -> tuple[int, list[int]]:
+        agg_pct = 0
+        cores: list[int] = []
+        try:
+            with open("/proc/stat", "r", encoding="utf-8") as f:
+                for line in f:
+                    if not line.startswith("cpu"):
+                        break
+                    parts = line.split()
+                    if len(parts) < 8:
+                        continue
+                    key = parts[0]
+                    vals = [int(x) for x in parts[1:9]]
+                    idle = vals[3] + vals[4]
+                    total = sum(vals)
+                    prev = self._prev_cpu.get(key)
+                    self._prev_cpu[key] = (idle, total)
+                    pct = 0
+                    if prev is not None:
+                        dt = total - prev[1]
+                        di = idle - prev[0]
+                        if dt > 0:
+                            pct = max(0, min(100, int(round((1.0 - (di / dt)) * 100.0))))
+                    elif key == "cpu":
+                        # First one-shot fallback from persisted state or loadavg
+                        if PREV_CPU_FILE.exists():
+                            try:
+                                saved = json.loads(PREV_CPU_FILE.read_text(encoding="utf-8"))
+                                dt = total - int(saved.get("total", 0))
+                                di = idle - int(saved.get("idle", 0))
+                                if dt > 0 and int(saved.get("total", 0)) > 0:
+                                    pct = max(0, min(100, int(round((1.0 - (di / dt)) * 100.0))))
+                            except Exception:
+                                pass
+                        if pct == 0:
+                            c = os.cpu_count() or 1
+                            pct = max(0, min(100, int(round((os.getloadavg()[0] / c) * 100.0))))
+                    if key == "cpu":
+                        agg_pct = pct
+                        try:
+                            PREV_CPU_FILE.write_text(json.dumps({"idle": idle, "total": total}), encoding="utf-8")
+                        except Exception:
+                            pass
+                    else:
+                        cores.append(pct)
+        except Exception:
+            pass
+        return agg_pct, cores
+
+    def _read_cpu_temp(self) -> int:
+        if not self._cpu_temp_path:
+            return -1
+        try:
+            val = int(round(int(self._cpu_temp_path.read_text(encoding="utf-8").strip()) / 1000.0))
+            return val if 0 < val <= 150 else -1
+        except Exception:
+            return -1
+
+    def _read_cpu_freq_ghz(self) -> float:
+        if not self._freq_paths:
+            return 0.0
+        vals: list[int] = []
+        for p in self._freq_paths:
+            try:
+                vals.append(int(p.read_text(encoding="utf-8").strip()))
+            except Exception:
+                continue
+        if not vals:
+            return 0.0
+        # Average of active cores (top half avoids idle E-cores dragging readout too low)
+        vals.sort(reverse=True)
+        top = vals[: max(1, len(vals) // 2)]
+        return round((sum(top) / len(top)) / 1_000_000.0, 2)
+
+    def _read_memory(self) -> dict:
+        info: dict[str, int] = {}
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        info[parts[0].rstrip(":")] = int(parts[1])
+            total_kb = info.get("MemTotal", 0)
+            avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+            free_kb = info.get("MemFree", 0)
+            used_kb = max(0, total_kb - avail_kb)
+            cached_kb = max(0, avail_kb - free_kb)
+            used_pct = int(round((used_kb / total_kb) * 100.0)) if total_kb > 0 else 0
+            cached_pct = int(round((cached_kb / total_kb) * 100.0)) if total_kb > 0 else 0
+            return {
+                "usedGb": round(used_kb / (1024.0 * 1024.0), 1),
+                "cachedGb": round(cached_kb / (1024.0 * 1024.0), 1),
+                "totalGb": round(total_kb / (1024.0 * 1024.0), 1),
+                "percent": max(0, min(100, used_pct)),
+                "cachedPercent": max(0, min(100 - used_pct, cached_pct)),
+            }
+        except Exception:
+            return {"usedGb": 0.0, "cachedGb": 0.0, "totalGb": 0.0, "percent": 0, "cachedPercent": 0}
+
+    def _read_net_raw(self) -> tuple[float, float]:
+        now = time.monotonic()
+        rx_total = 0
+        tx_total = 0
+        try:
+            with open("/proc/net/dev", "r", encoding="utf-8") as f:
+                for line in f:
+                    if ":" not in line:
+                        continue
+                    iface, rest = line.split(":", 1)
+                    iface = iface.strip()
+                    if not iface or iface.startswith(_SKIP_IFACE_PREFIXES):
+                        continue
+                    cols = rest.split()
+                    if len(cols) >= 9:
+                        rx_total += int(cols[0])
+                        tx_total += int(cols[8])
+        except Exception:
+            return 0.0, 0.0
+
+        prev = self._prev_net
+        self._prev_net = (now, rx_total, tx_total)
+        if prev is None:
+            return 0.0, 0.0
+        dt = now - prev[0]
+        if dt <= 0.05:
+            return 0.0, 0.0
+        rx_kbps = max(0.0, (rx_total - prev[1]) / dt / 1024.0)
+        tx_kbps = max(0.0, (tx_total - prev[2]) / dt / 1024.0)
+        return round(rx_kbps, 1), round(tx_kbps, 1)
+
+    def _read_disk_io_raw(self) -> tuple[float, float]:
+        now = time.monotonic()
+        r_sec = 0
+        w_sec = 0
+        try:
+            with open("/proc/diskstats", "r", encoding="utf-8") as f:
+                for line in f:
+                    cols = line.split()
+                    if len(cols) < 10:
+                        continue
+                    dev = cols[2]
+                    if not _WHOLE_DISK_RE.match(dev):
+                        continue
+                    r_sec += int(cols[5])
+                    w_sec += int(cols[9])
+        except Exception:
+            return 0.0, 0.0
+
+        prev = self._prev_disk
+        self._prev_disk = (now, r_sec, w_sec)
+        if prev is None:
+            return 0.0, 0.0
+        dt = now - prev[0]
+        if dt <= 0.05:
+            return 0.0, 0.0
+        # Sectors are 512 bytes
+        r_mbps = max(0.0, ((r_sec - prev[1]) * 512.0) / dt / (1024.0 * 1024.0))
+        w_mbps = max(0.0, ((w_sec - prev[2]) * 512.0) / dt / (1024.0 * 1024.0))
+        return round(r_mbps, 1), round(w_mbps, 1)
+
+    def _read_disk(self) -> dict:
+        r_mbps, w_mbps = self._read_disk_io_raw()
+        try:
+            st = os.statvfs("/")
+            total = st.f_blocks * st.f_frsize
+            avail = st.f_bavail * st.f_frsize
+            used = max(0, total - avail)
+            pct = int(round((used / total) * 100.0)) if total > 0 else 0
+            return {
+                "usedGb": round(used / (1024.0 ** 3), 0),
+                "totalGb": round(total / (1024.0 ** 3), 0),
+                "percent": max(0, min(100, pct)),
+                "readMbps": r_mbps,
+                "writeMbps": w_mbps,
+            }
+        except Exception:
+            return {"usedGb": 0, "totalGb": 0, "percent": 0, "readMbps": r_mbps, "writeMbps": w_mbps}
+
+    def _read_uptime(self) -> str:
+        try:
+            secs = int(float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0]))
+            days, rem = divmod(secs, 86400)
+            hours, rem = divmod(rem, 3600)
+            mins = rem // 60
+            if days > 0:
+                return f"{days}d {hours}h"
+            if hours > 0:
+                return f"{hours}h {mins}m"
+            return f"{mins}m"
+        except Exception:
+            return ""
+
+    def _read_top_processes(self, sort_by: str = "-pcpu", limit: int = 6) -> list[dict]:
+        my_pid = os.getpid()
+        try:
+            out = subprocess.check_output(
+                ["ps", "-eo", "pid,comm,pcpu,pmem", f"--sort={sort_by}", "--no-headers"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
+            rows = []
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                try:
+                    pid = int(parts[0])
+                except ValueError:
+                    continue
+                if pid == my_pid:
+                    continue
+                comm = parts[1]
+                if comm in ("ps", "sys_metrics.py"):
+                    continue
+                try:
+                    cpu = round(float(parts[2]), 1)
+                    mem = round(float(parts[3]), 1)
+                except ValueError:
+                    continue
+                rows.append({"pid": pid, "name": comm, "cpu": cpu, "mem": mem})
+                if len(rows) >= limit:
+                    break
+            return rows
+        except Exception:
+            return []
+
+    def sample(self, include_procs: bool = False) -> dict:
+        cpu_pct, cores = self._read_cpu_raw()
+        rx_kbps, tx_kbps = self._read_net_raw()
+        payload = {
+            "cpu": {
+                "percent": cpu_pct,
+                "temp": self._read_cpu_temp(),
+                "freqGhz": self._read_cpu_freq_ghz(),
+                "cores": cores,
+            },
+            "gpu": self._nvml.read(),
+            "ram": self._read_memory(),
+            "disk": self._read_disk(),
+            "net": {
+                "rxKbps": rx_kbps,
+                "txKbps": tx_kbps,
+            },
+            "uptime": self._read_uptime(),
+            "cpuModel": self._cpu_model,
+        }
+        if include_procs:
+            top_cpu = self._read_top_processes("-pcpu", 6)
+            top_mem = self._read_top_processes("-pmem", 6)
+            payload["topProcesses"] = top_cpu
+            payload["topProcessesMem"] = top_mem
+        return payload
+
+
+def run_stream() -> int:
+    sampler = TelemetrySampler()
+    mode = "idle"  # "idle" (2.5s) | "open" (1.0s) | "full" (1.0s + topProcesses)
+    # Wait briefly after constructor priming so first emitted CPU/net delta is real
+    time.sleep(0.15)
+    sys.stdout.write(json.dumps(sampler.sample(False), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+    next_tick = time.monotonic() + 2.5
+    stdin_fd = sys.stdin.fileno()
+
+    while True:
+        wait = max(0.05, next_tick - time.monotonic())
+        try:
+            readable, _, _ = select.select([stdin_fd], [], [], wait)
+        except Exception:
+            break
+
+        force_now = False
+        if readable:
+            raw = os.read(stdin_fd, 4096)
+            if not raw:
+                # Parent closed stdin -> exit cleanly
+                break
+            for line in raw.decode("utf-8", errors="ignore").splitlines():
+                cmd = line.strip().lower()
+                if cmd in ("idle", "open", "full"):
+                    if cmd != mode:
+                        prev_mode = mode
+                        mode = cmd
+                        if cmd == "full" or (prev_mode == "idle" and cmd == "open"):
+                            force_now = True
+
+        now = time.monotonic()
+        if force_now or now >= next_tick:
+            try:
+                data = sampler.sample(include_procs=(mode == "full"))
+                sys.stdout.write(json.dumps(data, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+            except BrokenPipeError:
+                break
+            except Exception:
+                pass
+            interval = 2.5 if mode == "idle" else 1.0
+            next_tick = time.monotonic() + interval
+
+    return 0
+
+
+def main() -> int:
+    if "--stream" in sys.argv[1:]:
+        return run_stream()
+    full = "--full" in sys.argv[1:]
+    sampler = TelemetrySampler()
+    time.sleep(0.12)
+    print(json.dumps(sampler.sample(full), ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

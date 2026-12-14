@@ -1,0 +1,630 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import qs.Commons
+import "../components"
+
+Flickable {
+  id: page
+  required property var root
+  required property var theme
+
+  property string procSort: "cpu" // "cpu" | "mem"
+  property int confirmKillPid: -1
+
+  readonly property var m: root.sysMetrics || ({})
+  readonly property var cpu: m.cpu || ({ percent: 0, temp: -1, freqGhz: 0, cores: [] })
+  readonly property var gpu: m.gpu || ({ available: false, name: "", percent: 0, temp: -1, vramUsedGb: 0, vramTotalGb: 0, vramPercent: 0, powerW: 0, powerLimitW: 0, clockMhz: 0 })
+  readonly property var ram: m.ram || ({ usedGb: 0, cachedGb: 0, totalGb: 0, percent: 0, cachedPercent: 0 })
+  readonly property var disk: m.disk || ({ usedGb: 0, totalGb: 0, percent: 0, readMbps: 0, writeMbps: 0 })
+  readonly property var net: m.net || ({ rxKbps: 0, txKbps: 0 })
+  readonly property var cores: Array.isArray(cpu.cores) ? cpu.cores : []
+  readonly property var procs: {
+    if (procSort === "mem" && Array.isArray(m.topProcessesMem) && m.topProcessesMem.length > 0) {
+      return m.topProcessesMem
+    }
+    return Array.isArray(m.topProcesses) ? m.topProcesses : []
+  }
+
+  Timer {
+    id: killResetTimer
+    interval: 3000
+    repeat: false
+    onTriggered: page.confirmKillPid = -1
+  }
+  readonly property string cpuModel: String(m.cpuModel || "")
+  readonly property string uptimeStr: String(m.uptime || "")
+  readonly property bool cpuHot: Number(cpu.percent || 0) >= 85 || Number(cpu.temp || 0) >= 80
+  readonly property bool gpuHot: Number(gpu.percent || 0) >= 90 || Number(gpu.temp || 0) >= 82
+
+  function fmtGbPair(used, total, decimals) {
+    var u = Number(used || 0)
+    var tot = Number(total || 0)
+    if (tot <= 0) return "—"
+    return (decimals > 0 ? u.toFixed(decimals) : Math.round(u)) + "/" + (decimals > 0 ? tot.toFixed(decimals) : Math.round(tot)) + "G"
+  }
+
+  function fmtNetRate(kbps) {
+    var v = Number(kbps || 0)
+    if (v >= 1024) return (v / 1024.0).toFixed(1) + " MB/s"
+    if (v >= 10) return Math.round(v) + " KB/s"
+    return v.toFixed(1) + " KB/s"
+  }
+
+  width: parent ? parent.width : Style.space(356)
+  implicitHeight: Math.min(col.implicitHeight, Style.space(560))
+  contentWidth: width
+  contentHeight: col.implicitHeight
+  clip: true
+  boundsBehavior: Flickable.StopAtBounds
+  ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+  Column {
+    id: col
+    width: parent.width
+    spacing: Style.space(10)
+
+    // --- 1. Live Dual-Trace Oscilloscope + Hardware Vitals ---
+    BentoCard {
+      theme: page.theme
+      width: parent.width
+      implicitHeight: scopeCol.implicitHeight + Style.space(20)
+      padding: Style.space(10)
+
+      Column {
+        id: scopeCol
+        width: parent.width
+        spacing: Style.space(8)
+
+        RowLayout {
+          width: parent.width
+          spacing: Style.space(6)
+
+          Text {
+            textFormat: Text.PlainText
+            text: {
+              var parts = []
+              if (page.cpuModel) parts.push(page.cpuModel)
+              if (page.gpu.available && page.gpu.name) parts.push(page.gpu.name)
+              return parts.length > 0 ? parts.join(" · ") : root.tr("sys.resources")
+            }
+            color: theme.fg
+            font.family: theme.uiFontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: Font.DemiBold
+            elide: Text.ElideRight
+            Layout.fillWidth: true
+          }
+
+          Text {
+            visible: page.uptimeStr !== ""
+            textFormat: Text.PlainText
+            text: root.tr("sys.uptime", page.uptimeStr)
+            color: theme.dimFg
+            font.family: theme.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+        }
+
+        TelemetryGraph {
+          theme: page.theme
+          width: parent.width
+          height: Style.space(96)
+          primaryHistory: root.sysCpuHistory
+          secondaryHistory: root.sysGpuHistory
+          secondaryVisible: !!page.gpu.available
+          historyVersion: root.sysHistoryVersion
+          primaryLabel: "CPU"
+          secondaryLabel: "GPU"
+          primaryColor: page.cpuHot ? theme.urgent : theme.accent
+          secondaryColor: page.gpuHot ? theme.urgent : theme.secondaryAccent
+          sampleIntervalSec: 1.0
+          showGridLabels: true
+        }
+
+        // Compact hardware vitals strip
+        Row {
+          width: parent.width
+          spacing: Style.space(6)
+          readonly property real tileW: Math.floor((width - spacing) / 2)
+
+          Rectangle {
+            width: parent.tileW
+            height: Style.space(34)
+            radius: Math.min(theme.radius, Style.space(4))
+            color: Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.04)
+            border.width: 1
+            border.color: theme.cardBorder
+
+            RowLayout {
+              anchors.fill: parent
+              anchors.leftMargin: Style.space(8)
+              anchors.rightMargin: Style.space(8)
+              spacing: Style.space(6)
+
+              Rectangle {
+                width: Style.space(3)
+                height: Style.space(18)
+                radius: 1
+                color: page.cpuHot ? theme.urgent : theme.accent
+                Layout.alignment: Qt.AlignVCenter
+              }
+
+              Column {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignVCenter
+                spacing: 1
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: "CPU " + Math.round(Number(page.cpu.percent || 0)) + "%"
+                  color: theme.fg
+                  font.family: theme.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.weight: Font.Bold
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: (Number(page.cpu.temp || 0) > 0 ? (Math.round(Number(page.cpu.temp)) + "°C") : "—")
+                    + (Number(page.cpu.freqGhz || 0) > 0 ? (" · " + Number(page.cpu.freqGhz).toFixed(2) + " GHz") : "")
+                  color: page.cpuHot ? theme.urgent : theme.dimFg
+                  font.family: theme.fontFamily
+                  font.pixelSize: Style.font.caption - 1
+                }
+              }
+            }
+          }
+
+          Rectangle {
+            visible: !!page.gpu.available
+            width: parent.tileW
+            height: Style.space(34)
+            radius: Math.min(theme.radius, Style.space(4))
+            color: Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.04)
+            border.width: 1
+            border.color: theme.cardBorder
+
+            RowLayout {
+              anchors.fill: parent
+              anchors.leftMargin: Style.space(8)
+              anchors.rightMargin: Style.space(8)
+              spacing: Style.space(6)
+
+              Rectangle {
+                width: Style.space(3)
+                height: Style.space(18)
+                radius: 1
+                color: page.gpuHot ? theme.urgent : theme.secondaryAccent
+                Layout.alignment: Qt.AlignVCenter
+              }
+
+              Column {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignVCenter
+                spacing: 1
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: "GPU " + Math.round(Number(page.gpu.percent || 0)) + "%"
+                  color: theme.fg
+                  font.family: theme.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.weight: Font.Bold
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: (Number(page.gpu.temp || 0) > 0 ? (Math.round(Number(page.gpu.temp)) + "°C") : "—")
+                    + (Number(page.gpu.powerW || 0) > 0 ? (" · " + Math.round(Number(page.gpu.powerW)) + "W") : "")
+                  color: page.gpuHot ? theme.urgent : theme.dimFg
+                  font.family: theme.fontFamily
+                  font.pixelSize: Style.font.caption - 1
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // --- 2. Per-Core LED Spectrum Matrix ---
+    BentoCard {
+      visible: page.cores.length > 0
+      theme: page.theme
+      width: parent.width
+      implicitHeight: coreCol.implicitHeight + Style.space(20)
+      padding: Style.space(10)
+
+      Column {
+        id: coreCol
+        width: parent.width
+        spacing: Style.space(6)
+
+        RowLayout {
+          width: parent.width
+          spacing: Style.space(6)
+
+          Text {
+            textFormat: Text.PlainText
+            text: root.tr("sys.threads", page.cores.length)
+            color: theme.dimFg
+            font.family: theme.uiFontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: Font.Bold
+            font.letterSpacing: 0.8
+            Layout.fillWidth: true
+          }
+
+          Text {
+            visible: Number(page.cpu.freqGhz || 0) > 0
+            textFormat: Text.PlainText
+            text: Number(page.cpu.freqGhz || 0).toFixed(2) + " GHz"
+            color: theme.dimFg
+            font.family: theme.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+        }
+
+        CoreMatrix {
+          theme: page.theme
+          width: parent.width
+          cores: page.cores
+          updateVersion: root.sysHistoryVersion
+        }
+      }
+    }
+
+    // --- 3. Mirrored Bidirectional Network I/O Scope ---
+    BentoCard {
+      theme: page.theme
+      width: parent.width
+      implicitHeight: netCol.implicitHeight + Style.space(20)
+      padding: Style.space(10)
+
+      Column {
+        id: netCol
+        width: parent.width
+        spacing: Style.space(6)
+
+        RowLayout {
+          width: parent.width
+          spacing: Style.space(8)
+
+          Text {
+            textFormat: Text.PlainText
+            text: root.tr("sys.networkIo")
+            color: theme.dimFg
+            font.family: theme.uiFontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: Font.Bold
+            font.letterSpacing: 0.8
+            Layout.fillWidth: true
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: "↓ " + page.fmtNetRate(page.net.rxKbps)
+            color: theme.accent
+            font.family: theme.fontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: Font.Medium
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: "↑ " + page.fmtNetRate(page.net.txKbps)
+            color: theme.secondaryAccent
+            font.family: theme.fontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: Font.Medium
+          }
+        }
+
+        MirrorSparkline {
+          theme: page.theme
+          width: parent.width
+          height: Style.space(54)
+          upHistory: root.sysNetRxHistory
+          downHistory: root.sysNetTxHistory
+          historyVersion: root.sysHistoryVersion
+        }
+      }
+    }
+
+    // --- 4. Memory & Storage Breakdown ---
+    BentoCard {
+      theme: page.theme
+      width: parent.width
+      implicitHeight: memCol.implicitHeight + Style.space(20)
+      padding: Style.space(10)
+
+      Column {
+        id: memCol
+        width: parent.width
+        spacing: Style.space(7)
+
+        RowLayout {
+          width: parent.width
+          spacing: Style.space(6)
+
+          Text {
+            textFormat: Text.PlainText
+            text: root.tr("sys.memoryStorage")
+            color: theme.dimFg
+            font.family: theme.uiFontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: Font.Bold
+            font.letterSpacing: 0.8
+            Layout.fillWidth: true
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: "R " + Number(page.disk.readMbps || 0).toFixed(1) + " · W " + Number(page.disk.writeMbps || 0).toFixed(1) + " MB/s"
+            color: theme.subtleFg
+            font.family: theme.fontFamily
+            font.pixelSize: Style.font.caption - 1
+          }
+        }
+
+        MetricBar {
+          theme: page.theme
+          width: parent.width
+          label: "RAM"
+          labelWidth: Style.space(38)
+          valueWidth: Style.space(90)
+          percent: Number(page.ram.percent || 0)
+          secondaryPercent: Number(page.ram.cachedPercent || 0)
+          valueText: page.fmtGbPair(page.ram.usedGb, page.ram.totalGb, 1)
+          hot: Number(page.ram.percent || 0) >= 88
+        }
+
+        MetricBar {
+          visible: !!page.gpu.available && Number(page.gpu.vramTotalGb || 0) > 0
+          theme: page.theme
+          width: parent.width
+          label: "VRAM"
+          labelWidth: Style.space(38)
+          valueWidth: Style.space(90)
+          percent: Number(page.gpu.vramPercent || 0)
+          valueText: page.fmtGbPair(page.gpu.vramUsedGb, page.gpu.vramTotalGb, 1)
+          hot: Number(page.gpu.vramPercent || 0) >= 90
+        }
+
+        MetricBar {
+          theme: page.theme
+          width: parent.width
+          label: "DISK"
+          labelWidth: Style.space(38)
+          valueWidth: Style.space(90)
+          percent: Number(page.disk.percent || 0)
+          valueText: page.fmtGbPair(page.disk.usedGb, page.disk.totalGb, 0)
+          hot: Number(page.disk.percent || 0) >= 90
+        }
+      }
+    }
+
+    // --- 5. Top Processes (Sortable CPU / MEM + Safe Quick-Kill) ---
+    BentoCard {
+      theme: page.theme
+      width: parent.width
+      implicitHeight: procCol.implicitHeight + Style.space(20)
+      padding: Style.space(10)
+
+      Column {
+        id: procCol
+        width: parent.width
+        spacing: Style.space(5)
+
+        RowLayout {
+          width: parent.width
+          spacing: Style.space(6)
+
+          Text {
+            textFormat: Text.PlainText
+            text: root.tr("sys.processes")
+            color: theme.dimFg
+            font.family: theme.uiFontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: Font.Bold
+            font.letterSpacing: 0.8
+            Layout.fillWidth: true
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: page.procSort === "cpu" ? "CPU ▼" : "CPU"
+            color: page.procSort === "cpu" ? theme.accent : (cpuHdrMouse.containsMouse ? theme.fg : theme.subtleFg)
+            font.family: theme.fontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: page.procSort === "cpu" ? Font.Bold : Font.Normal
+            horizontalAlignment: Text.AlignRight
+            Layout.preferredWidth: Style.space(52)
+
+            MouseArea {
+              id: cpuHdrMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: page.procSort = "cpu"
+            }
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: page.procSort === "mem" ? "MEM ▼" : "MEM"
+            color: page.procSort === "mem" ? theme.accent : (memHdrMouse.containsMouse ? theme.fg : theme.subtleFg)
+            font.family: theme.fontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: page.procSort === "mem" ? Font.Bold : Font.Normal
+            horizontalAlignment: Text.AlignRight
+            Layout.preferredWidth: Style.space(52)
+
+            MouseArea {
+              id: memHdrMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: page.procSort = "mem"
+            }
+          }
+
+          Item { Layout.preferredWidth: Style.space(18) }
+        }
+
+        Repeater {
+          model: page.procs
+          delegate: Item {
+            id: procRow
+            required property var modelData
+            readonly property int pidVal: Number(modelData.pid || 0)
+            readonly property real cpuVal: Number(modelData.cpu || 0)
+            readonly property real memVal: Number(modelData.mem || 0)
+            readonly property real activeMetric: page.procSort === "mem" ? memVal : cpuVal
+            readonly property real barRatio: Math.max(0, Math.min(1, activeMetric / (page.procSort === "mem" ? 50.0 : 100.0)))
+            readonly property bool confirming: pidVal > 0 && page.confirmKillPid === pidVal
+
+            width: procCol.width
+            height: Style.space(22)
+
+            HoverHandler { id: procRowHover }
+
+            // Subtle proportional micro-bar behind row
+            Rectangle {
+              anchors.left: parent.left
+              anchors.top: parent.top
+              anchors.bottom: parent.bottom
+              width: Math.max(barRatio > 0.005 ? Style.space(3) : 0, parent.width * barRatio)
+              radius: Math.min(theme.radius, Style.space(3))
+              color: activeMetric >= 50
+                ? Qt.rgba(theme.urgent.r, theme.urgent.g, theme.urgent.b, 0.16)
+                : Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.12)
+            }
+
+            RowLayout {
+              anchors.fill: parent
+              anchors.leftMargin: Style.space(4)
+              anchors.rightMargin: Style.space(2)
+              spacing: Style.space(6)
+
+              Text {
+                textFormat: Text.PlainText
+                text: String(modelData.name || "")
+                color: theme.fg
+                font.family: theme.fontFamily
+                font.pixelSize: Style.font.caption
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: cpuVal.toFixed(1) + "%"
+                color: cpuVal >= 50 ? theme.urgent : (page.procSort === "cpu" ? theme.accent : theme.dimFg)
+                font.family: theme.fontFamily
+                font.pixelSize: Style.font.caption
+                horizontalAlignment: Text.AlignRight
+                Layout.preferredWidth: Style.space(52)
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: memVal.toFixed(1) + "%"
+                color: memVal >= 25 ? theme.urgent : (page.procSort === "mem" ? theme.accent : theme.dimFg)
+                font.family: theme.fontFamily
+                font.pixelSize: Style.font.caption
+                horizontalAlignment: Text.AlignRight
+                Layout.preferredWidth: Style.space(52)
+              }
+
+              Rectangle {
+                visible: procRow.pidVal > 0 && (procRowHover.hovered || procRow.confirming)
+                Layout.preferredWidth: procRow.confirming ? Style.space(36) : Style.space(18)
+                Layout.preferredHeight: Style.space(18)
+                Layout.alignment: Qt.AlignVCenter
+                radius: Math.min(theme.radius, Style.space(3))
+                color: procRow.confirming
+                  ? theme.urgent
+                  : (killMouse.containsMouse ? Qt.rgba(theme.urgent.r, theme.urgent.g, theme.urgent.b, 0.22) : "transparent")
+
+                Text {
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: procRow.confirming ? "Kill" : "×"
+                  color: procRow.confirming ? theme.badgeOnText : theme.urgent
+                  font.family: theme.fontFamily
+                  font.pixelSize: procRow.confirming ? (Style.font.caption - 2) : Style.font.bodySmall
+                  font.weight: Font.Bold
+                }
+
+                MouseArea {
+                  id: killMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: {
+                    if (!procRow.confirming) {
+                      page.confirmKillPid = procRow.pidVal
+                      killResetTimer.restart()
+                    } else {
+                      page.confirmKillPid = -1
+                      root.killProcess(procRow.pidVal)
+                    }
+                  }
+                }
+              }
+
+              Item {
+                visible: !(procRow.pidVal > 0 && (procRowHover.hovered || procRow.confirming))
+                Layout.preferredWidth: Style.space(18)
+              }
+            }
+          }
+        }
+
+        Text {
+          visible: page.procs.length === 0
+          textFormat: Text.PlainText
+          text: root.tr("sys.loading")
+          color: theme.dimFg
+          font.family: theme.uiFontFamily
+          font.pixelSize: Style.font.caption
+        }
+      }
+    }
+
+    // --- 6. Power Profile Card (laptops / battery devices only) ---
+    BentoCard {
+      visible: root.batteryPresent && root.powerProfileItems.length > 0
+      theme: page.theme
+      width: parent.width
+      implicitHeight: pwrCol.implicitHeight + Style.space(20)
+      padding: Style.space(10)
+
+      Column {
+        id: pwrCol
+        width: parent.width
+        spacing: Style.space(8)
+
+        Text {
+          textFormat: Text.PlainText
+          text: root.tr("sys.powerProfile")
+          color: theme.dimFg
+          font.family: theme.uiFontFamily
+          font.pixelSize: Style.font.caption
+          font.weight: Font.Bold
+          font.letterSpacing: 0.8
+        }
+
+        SegmentedPills {
+          theme: page.theme
+          width: parent.width
+          items: root.powerProfileItems
+          currentValue: root.activePowerProfile
+          onSelected: function(idx, val) { root.setPowerProfile(String(val)) }
+        }
+      }
+    }
+  }
+}

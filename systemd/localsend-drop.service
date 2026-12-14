@@ -1,0 +1,13 @@
+[Unit]
+Description=LocalSend Drop lightweight receiver daemon
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/localsend-drop/localsend_drop.py daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
