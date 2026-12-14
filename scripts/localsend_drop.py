@@ -1135,11 +1135,10 @@ class LocalSendDaemon:
         signal.signal(signal.SIGINT, _handle_signal)
 
         try:
-            self.httpd = ThreadingHTTPSServer(("0.0.0.0", port), LocalSendRequestHandler, self)
             ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ssl_ctx.load_cert_chain(certfile=str(self.cert_file), keyfile=str(self.key_file))
             ssl_ctx.verify_mode = ssl.CERT_NONE
-            self.httpd.socket = ssl_ctx.wrap_socket(self.httpd.socket, server_side=True)
+            self.httpd = ThreadingHTTPSServer(("0.0.0.0", port), LocalSendRequestHandler, self, ssl_ctx)
         except OSError as exc:
             self.error = f"Cannot bind TCP port {port}: {exc}"
             self.write_state()
@@ -1170,17 +1169,74 @@ class LocalSendDaemon:
             self.write_state()
 
 
+MAX_CONCURRENT_HANDLERS = 32
+TLS_HANDSHAKE_TIMEOUT = 10.0
+REQUEST_IO_TIMEOUT = 30.0
+UPLOAD_IO_TIMEOUT = 60.0
+JSON_BODY_MAX_BYTES = 2 * 1024 * 1024
+JSON_BODY_DEADLINE = 15.0
+MAX_CHUNK_LINE_BYTES = 1024
+MAX_FILE_BYTES = 10 * 1024 * 1024 * 1024
+MAX_SESSION_BYTES = 20 * 1024 * 1024 * 1024
+
+
+class _PayloadTooLargeError(Exception):
+    pass
+
+
 class ThreadingHTTPSServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 32
 
-    def __init__(self, server_address: tuple[str, int], handler_cls: type, daemon: LocalSendDaemon) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type,
+        daemon: LocalSendDaemon,
+        ssl_ctx: ssl.SSLContext,
+    ) -> None:
         self.localsend = daemon
+        self.ssl_ctx = ssl_ctx
+        self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_HANDLERS)
         super().__init__(server_address, handler_cls)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        # Cap concurrent worker threads so stalled peers cannot exhaust listener resources.
+        if not self._conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        t = threading.Thread(target=self.process_request_thread, args=(request, client_address), daemon=True)
+        try:
+            t.start()
+        except Exception:
+            self._conn_sem.release()
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        conn = request
+        try:
+            # Perform TLS handshake inside the worker thread with an explicit deadline
+            # so slow or malicious peers never block the main accept() loop.
+            conn = self.ssl_ctx.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
+            conn.settimeout(TLS_HANDSHAKE_TIMEOUT)
+            conn.do_handshake()
+            conn.settimeout(REQUEST_IO_TIMEOUT)
+            self.finish_request(conn, client_address)
+        except Exception:
+            self.handle_error(conn, client_address)
+        finally:
+            self.shutdown_request(conn)
+            self._conn_sem.release()
 
 
 class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = REQUEST_IO_TIMEOUT
+
+    def setup(self) -> None:
+        self.connection.settimeout(REQUEST_IO_TIMEOUT)
+        super().setup()
 
     def log_message(self, format: str, *args: Any) -> None:
         # Quiet logging; uncomment for debugging
@@ -1206,12 +1262,36 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_json_body(self) -> dict[str, Any] | None:
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if length <= 0 or length > 20 * 1024 * 1024:
-            return None
-        raw = self.rfile.read(length)
+        raw_len = self.headers.get("Content-Length", "0")
         try:
-            parsed = json.loads(raw.decode("utf-8"))
+            length = int(raw_len or 0)
+        except ValueError:
+            return None
+        if length <= 0 or length > JSON_BODY_MAX_BYTES:
+            return None
+        deadline = time.monotonic() + JSON_BODY_DEADLINE
+        chunks: list[bytes] = []
+        remaining = length
+        try:
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                self.connection.settimeout(min(REQUEST_IO_TIMEOUT, left))
+                buf = self.rfile.read(min(65536, remaining))
+                if not buf:
+                    return None
+                chunks.append(buf)
+                remaining -= len(buf)
+        except (TimeoutError, socket.timeout, OSError):
+            return None
+        finally:
+            try:
+                self.connection.settimeout(REQUEST_IO_TIMEOUT)
+            except Exception:
+                pass
+        try:
+            parsed = json.loads(b"".join(chunks).decode("utf-8"))
             return parsed if isinstance(parsed, dict) else None
         except Exception:
             return None
@@ -1260,6 +1340,25 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
         if not files:
             self.send_json(400, {"message": "No files"})
             return
+
+        # Validate declared file sizes before prompting the user so accepted byte limits are exact.
+        total_declared = 0
+        for fmeta in files.values():
+            if not isinstance(fmeta, dict):
+                self.send_json(400, {"message": "Invalid file entry"})
+                return
+            try:
+                fsize = int(fmeta.get("size") or 0)
+            except (TypeError, ValueError):
+                self.send_json(400, {"message": "Invalid file size"})
+                return
+            if fsize < 0 or fsize > MAX_FILE_BYTES:
+                self.send_json(413, {"message": "File size exceeds limit"})
+                return
+            total_declared += fsize
+            if total_declared > MAX_SESSION_BYTES:
+                self.send_json(413, {"message": "Transfer size exceeds limit"})
+                return
 
         client_ip = self.client_address[0]
         self.daemon.record_peer(sender_info, client_ip)
@@ -1334,6 +1433,7 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                 "fileType": str(fmeta.get("fileType") or ""),
                 "sha256": fmeta.get("sha256"),
                 "bytesReceived": 0,
+                "inProgress": False,
                 "done": False,
                 "savedPath": None,
             }
@@ -1346,6 +1446,8 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                 "senderAlias": sender_alias,
                 "senderFingerprint": sender_fp,
                 "files": session_files,
+                "acceptedTotalBytes": total_declared,
+                "totalBytesReceived": 0,
                 "currentFile": first_fname,
                 "cancelled": False,
                 "notified": False,
@@ -1375,9 +1477,33 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
             if not finfo or not secrets.compare_digest(finfo["token"], token):
                 self.send_json(403, {"message": "Invalid token"})
                 return
+            if finfo.get("done") or finfo.get("inProgress"):
+                self.send_json(409, {"message": "File already uploaded or in progress"})
+                return
+            finfo["inProgress"] = True
+            declared_size = int(finfo.get("size") or 0)
+            max_allowed = min(max(0, declared_size), MAX_FILE_BYTES)
+            accepted_session_bytes = min(int(session.get("acceptedTotalBytes") or declared_size), MAX_SESSION_BYTES)
             save_dir = Path(os.path.expanduser(self.daemon.cfg["saveDir"]))
             copy_text = bool(self.daemon.cfg.get("copyTextToClipboard", True))
 
+        content_length_hdr = self.headers.get("Content-Length")
+        transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+        if content_length_hdr is not None and "chunked" not in transfer_encoding:
+            try:
+                declared_cl = int(content_length_hdr)
+            except ValueError:
+                with self.daemon.lock:
+                    finfo["inProgress"] = False
+                self.send_json(400, {"message": "Invalid Content-Length"})
+                return
+            if declared_cl < 0 or declared_cl > max_allowed:
+                with self.daemon.lock:
+                    finfo["inProgress"] = False
+                self.send_json(413, {"message": "File exceeds accepted size"})
+                return
+
+        self.connection.settimeout(UPLOAD_IO_TIMEOUT)
         save_dir.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=".localsend-", suffix=".part", dir=str(save_dir))
         tmp_path = Path(tmp_name)
@@ -1398,31 +1524,48 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.daemon.write_state()
                 last_progress_emit = now
 
+        def _write_checked(out_f: Any, buf: bytes) -> None:
+            nonlocal written
+            next_written = written + len(buf)
+            if next_written > max_allowed:
+                raise _PayloadTooLargeError("File exceeds accepted size")
+            with self.daemon.lock:
+                if session.get("cancelled"):
+                    raise IOError("Session cancelled")
+                if int(session.get("totalBytesReceived") or 0) + len(buf) > accepted_session_bytes:
+                    raise _PayloadTooLargeError("Session exceeds accepted size")
+                session["totalBytesReceived"] = int(session.get("totalBytesReceived") or 0) + len(buf)
+            out_f.write(buf)
+            hasher.update(buf)
+            written = next_written
+            _update_rx_progress(written)
+
         try:
-            transfer_encoding = (self.headers.get("Transfer-Encoding") or "").lower()
-            content_length_hdr = self.headers.get("Content-Length")
             with os.fdopen(fd, "wb") as out_f:
                 if "chunked" in transfer_encoding:
                     while True:
-                        line = self.rfile.readline()
+                        line = self.rfile.readline(MAX_CHUNK_LINE_BYTES + 1)
                         if not line:
                             break
+                        if len(line) > MAX_CHUNK_LINE_BYTES or not line.endswith(b"\n"):
+                            raise ValueError("Invalid chunk header line")
                         chunk_size_str = line.split(b";", 1)[0].strip()
                         chunk_size = int(chunk_size_str, 16)
+                        if chunk_size < 0:
+                            raise ValueError("Negative chunk size")
                         if chunk_size == 0:
                             # Consume trailing CRLF
-                            self.rfile.readline()
+                            self.rfile.readline(MAX_CHUNK_LINE_BYTES)
                             break
+                        if written + chunk_size > max_allowed:
+                            raise _PayloadTooLargeError("Chunk exceeds accepted file size")
                         rem = chunk_size
                         while rem > 0:
                             buf = self.rfile.read(min(65536, rem))
                             if not buf:
                                 raise IOError("Unexpected EOF in chunked upload")
-                            out_f.write(buf)
-                            hasher.update(buf)
-                            written += len(buf)
+                            _write_checked(out_f, buf)
                             rem -= len(buf)
-                            _update_rx_progress(written)
                         self.rfile.read(2)  # trailing CRLF
                 elif content_length_hdr is not None:
                     rem = int(content_length_hdr)
@@ -1430,36 +1573,37 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                         buf = self.rfile.read(min(65536, rem))
                         if not buf:
                             raise IOError("Unexpected EOF during upload")
-                        out_f.write(buf)
-                        hasher.update(buf)
-                        written += len(buf)
+                        _write_checked(out_f, buf)
                         rem -= len(buf)
-                        _update_rx_progress(written)
                 else:
                     while True:
-                        buf = self.rfile.read(65536)
+                        remaining_budget = max_allowed - written
+                        # Read up to 1 byte past max_allowed so excess data is detected and rejected.
+                        read_n = min(65536, remaining_budget + 1)
+                        buf = self.rfile.read(read_n)
                         if not buf:
                             break
-                        out_f.write(buf)
-                        hasher.update(buf)
-                        written += len(buf)
-                        _update_rx_progress(written)
+                        _write_checked(out_f, buf)
                 out_f.flush()
 
             expected_sha = finfo.get("sha256")
             if expected_sha and hasher.hexdigest().lower() != str(expected_sha).strip().lower():
                 tmp_path.unlink(missing_ok=True)
+                with self.daemon.lock:
+                    finfo["inProgress"] = False
                 self.send_json(422, {"message": "SHA-256 mismatch"})
                 return
 
             with self.daemon.lock:
                 if session.get("cancelled"):
                     tmp_path.unlink(missing_ok=True)
+                    finfo["inProgress"] = False
                     self.send_json(403, {"message": "Cancelled"})
                     return
                 dest = unique_dest_path(save_dir, finfo["fileName"])
                 os.replace(tmp_path, dest)
                 finfo["bytesReceived"] = written
+                finfo["inProgress"] = False
                 finfo["done"] = True
                 finfo["savedPath"] = dest
                 finfo["actualSize"] = written
@@ -1521,9 +1665,36 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                         nid = dbus_notify(f"Received from {sender_alias}", body, actions=["folder", "Open Folder"], sticky=False, transient=False, timeout_ms=5000)
                         if nid > 0:
                             self.daemon.notify_watcher.register(nid, on_action=_on_multi)
+        except _PayloadTooLargeError as exc:
+            tmp_path.unlink(missing_ok=True)
+            with self.daemon.lock:
+                finfo["inProgress"] = False
+                session["cancelled"] = True
+                self.daemon.sessions.pop(session_id, None)
+            self.daemon.write_state()
+            dbus_notify("Transfer rejected", str(exc), sticky=False, transient=False, timeout_ms=4000, urgency=2)
+            self.send_json(413, {"message": str(exc)})
+        except (TimeoutError, socket.timeout) as exc:
+            tmp_path.unlink(missing_ok=True)
+            with self.daemon.lock:
+                finfo["inProgress"] = False
+                session["cancelled"] = True
+                self.daemon.sessions.pop(session_id, None)
+            self.daemon.write_state()
+            self.send_json(408, {"message": "Upload timed out"})
+        except ValueError as exc:
+            tmp_path.unlink(missing_ok=True)
+            with self.daemon.lock:
+                finfo["inProgress"] = False
+                session["cancelled"] = True
+                self.daemon.sessions.pop(session_id, None)
+            self.daemon.write_state()
+            self.send_json(400, {"message": str(exc)})
         except Exception as exc:
             tmp_path.unlink(missing_ok=True)
             with self.daemon.lock:
+                finfo["inProgress"] = False
+                session["cancelled"] = True
                 self.daemon.sessions.pop(session_id, None)
             self.daemon.write_state()
             dbus_notify("Transfer failed", str(exc), sticky=False, transient=False, timeout_ms=4000, urgency=2)

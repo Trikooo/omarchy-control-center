@@ -568,7 +568,7 @@ Panel {
       root.close()
       Quickshell.execDetached(["/usr/bin/python3", root.lsCliScript, "open", String(item.path)])
     } else if (item.text) {
-      Quickshell.execDetached(["wl-copy", String(item.text)])
+      root.copyTextToClipboard(String(item.text))
     }
   }
 
@@ -1151,10 +1151,22 @@ Panel {
     Quickshell.execDetached(["omarchy-shell", "shell", "summon", "omarchy.wifiqr", JSON.stringify(payload)])
   }
 
+  function copyTextToClipboard(val) {
+    var s = String(val || "")
+    if (!s) return
+    if (clipboardCopyProc.running) {
+      clipboardCopyProc.queuedPayload = s
+      return
+    }
+    clipboardCopyProc.payload = s
+    clipboardCopyProc.stdinEnabled = true
+    clipboardCopyProc.running = true
+  }
+
   function copyNetText(val) {
     var s = String(val || "").trim()
     if (!s) return
-    Quickshell.execDetached(["wl-copy", s])
+    copyTextToClipboard(s)
   }
 
   readonly property string wifiInfoScript: pluginDir + "/scripts/wifi_info.py"
@@ -1325,10 +1337,14 @@ Panel {
     applyNightlightCommand(t)
   }
 
-  function killProcess(pid) {
+  readonly property string killProcScript: pluginDir + "/scripts/kill_proc.py"
+
+  function killProcess(pid, startTime, name) {
     var p = Math.round(Number(pid) || 0)
-    if (p <= 1) return
-    Quickshell.execDetached(["kill", "-TERM", String(p)])
+    var st = String(startTime || "").trim()
+    var nm = String(name || "")
+    if (p <= 1 || !/^\d+$/.test(st) || nm === "") return
+    Quickshell.execDetached(["/usr/bin/python3", root.killProcScript, String(p), st, nm])
   }
 
   function toggleStayAwake() {
@@ -1758,6 +1774,27 @@ Panel {
             root.audioHw = parsed
           }
         } catch (e) {}
+      }
+    }
+  }
+
+  Process {
+    id: clipboardCopyProc
+    property string payload: ""
+    property string queuedPayload: ""
+    command: ["wl-copy", "--type", "text/plain;charset=utf-8"]
+    onStarted: {
+      if (stdinEnabled) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
+    onExited: {
+      if (queuedPayload !== "") {
+        var next = queuedPayload
+        queuedPayload = ""
+        root.copyTextToClipboard(next)
       }
     }
   }

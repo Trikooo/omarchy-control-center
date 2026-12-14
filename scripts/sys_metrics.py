@@ -383,11 +383,30 @@ class TelemetrySampler:
         except Exception:
             return ""
 
+    @staticmethod
+    def _read_proc_identity(pid: int) -> tuple[str, str, int] | None:
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            lpar = raw.find("(")
+            rpar = raw.rfind(")")
+            if lpar < 0 or rpar <= lpar:
+                return None
+            comm = raw[lpar + 1 : rpar]
+            rest = raw[rpar + 2 :].split()
+            if len(rest) <= 19 or not rest[19].isdigit():
+                return None
+            starttime = rest[19]
+            uid = os.stat(f"/proc/{pid}").st_uid
+            return comm, starttime, uid
+        except OSError:
+            return None
+
     def _read_top_processes(self, sort_by: str = "-pcpu", limit: int = 6) -> list[dict]:
         my_pid = os.getpid()
+        my_uid = os.getuid()
         try:
             out = subprocess.check_output(
-                ["ps", "-eo", "pid,comm,pcpu,pmem", f"--sort={sort_by}", "--no-headers"],
+                ["ps", "-eo", "pid,pcpu,pmem", f"--sort={sort_by}", "--no-headers"],
                 text=True,
                 stderr=subprocess.DEVNULL,
                 timeout=1.5,
@@ -395,23 +414,33 @@ class TelemetrySampler:
             rows = []
             for line in out.splitlines():
                 parts = line.split()
-                if len(parts) < 4:
+                if len(parts) < 3:
                     continue
                 try:
                     pid = int(parts[0])
                 except ValueError:
                     continue
-                if pid == my_pid:
+                if pid <= 1 or pid == my_pid:
                     continue
-                comm = parts[1]
+                ident = self._read_proc_identity(pid)
+                if ident is None:
+                    continue
+                comm, starttime, uid = ident
                 if comm in ("ps", "sys_metrics.py"):
                     continue
                 try:
-                    cpu = round(float(parts[2]), 1)
-                    mem = round(float(parts[3]), 1)
+                    cpu = round(float(parts[1]), 1)
+                    mem = round(float(parts[2]), 1)
                 except ValueError:
                     continue
-                rows.append({"pid": pid, "name": comm, "cpu": cpu, "mem": mem})
+                rows.append({
+                    "pid": pid,
+                    "startTime": starttime,
+                    "name": comm,
+                    "own": uid == my_uid,
+                    "cpu": cpu,
+                    "mem": mem,
+                })
                 if len(rows) >= limit:
                     break
             return rows

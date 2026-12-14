@@ -11,6 +11,8 @@ Flickable {
 
   property string procSort: "cpu" // "cpu" | "mem"
   property int confirmKillPid: -1
+  property string confirmKillStart: ""
+  property string confirmKillName: ""
 
   readonly property var m: root.sysMetrics || ({})
   readonly property var cpu: m.cpu || ({ percent: 0, temp: -1, freqGhz: 0, cores: [] })
@@ -30,7 +32,11 @@ Flickable {
     id: killResetTimer
     interval: 3000
     repeat: false
-    onTriggered: page.confirmKillPid = -1
+    onTriggered: {
+      page.confirmKillPid = -1
+      page.confirmKillStart = ""
+      page.confirmKillName = ""
+    }
   }
   readonly property string cpuModel: String(m.cpuModel || "")
   readonly property string uptimeStr: String(m.uptime || "")
@@ -479,11 +485,14 @@ Flickable {
             id: procRow
             required property var modelData
             readonly property int pidVal: Number(modelData.pid || 0)
+            readonly property string startVal: String(modelData.startTime || "")
+            readonly property string nameVal: String(modelData.name || "")
+            readonly property bool canKill: pidVal > 1 && startVal !== "" && nameVal !== "" && modelData.own !== false
             readonly property real cpuVal: Number(modelData.cpu || 0)
             readonly property real memVal: Number(modelData.mem || 0)
             readonly property real activeMetric: page.procSort === "mem" ? memVal : cpuVal
             readonly property real barRatio: Math.max(0, Math.min(1, activeMetric / (page.procSort === "mem" ? 50.0 : 100.0)))
-            readonly property bool confirming: pidVal > 0 && page.confirmKillPid === pidVal
+            readonly property bool confirming: canKill && page.confirmKillPid === pidVal && page.confirmKillStart === startVal && page.confirmKillName === nameVal
 
             width: procCol.width
             height: Style.space(22)
@@ -539,7 +548,7 @@ Flickable {
               }
 
               Rectangle {
-                visible: procRow.pidVal > 0 && (procRowHover.hovered || procRow.confirming)
+                visible: procRow.canKill && (procRowHover.hovered || procRow.confirming)
                 Layout.preferredWidth: procRow.confirming ? Style.space(36) : Style.space(18)
                 Layout.preferredHeight: Style.space(18)
                 Layout.alignment: Qt.AlignVCenter
@@ -566,17 +575,24 @@ Flickable {
                   onClicked: {
                     if (!procRow.confirming) {
                       page.confirmKillPid = procRow.pidVal
+                      page.confirmKillStart = procRow.startVal
+                      page.confirmKillName = procRow.nameVal
                       killResetTimer.restart()
                     } else {
+                      var p = procRow.pidVal
+                      var st = procRow.startVal
+                      var nm = procRow.nameVal
                       page.confirmKillPid = -1
-                      root.killProcess(procRow.pidVal)
+                      page.confirmKillStart = ""
+                      page.confirmKillName = ""
+                      root.killProcess(p, st, nm)
                     }
                   }
                 }
               }
 
               Item {
-                visible: !(procRow.pidVal > 0 && (procRowHover.hovered || procRow.confirming))
+                visible: !(procRow.canKill && (procRowHover.hovered || procRow.confirming))
                 Layout.preferredWidth: Style.space(18)
               }
             }
