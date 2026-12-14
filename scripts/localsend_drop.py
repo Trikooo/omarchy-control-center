@@ -13,6 +13,7 @@ localsend-drop: Lightweight LocalSend v2.1 daemon & CLI for Omarchy Linux.
 from __future__ import annotations
 
 import hashlib
+import html
 import http.client
 import http.server
 import io
@@ -48,23 +49,33 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 DATA_DIR = Path.home() / ".local" / "share" / "localsend-drop"
 CERT_FILE = DATA_DIR / "cert.pem"
 KEY_FILE = DATA_DIR / "key.pem"
-NOTIFY_ICON = str(DATA_DIR / "localsend-drop-symbolic.svg")
+_PLUGIN_ICON = Path(__file__).resolve().parent.parent / "localsend-symbolic.svg"
+NOTIFY_ICON = str(_PLUGIN_ICON if _PLUGIN_ICON.is_file() else (DATA_DIR / "localsend-drop-symbolic.svg"))
 STATE_DIR = Path.home() / ".local" / "state" / "localsend-drop"
 HISTORY_FILE = STATE_DIR / "history.json"
 
-RUNTIME_BASE = Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/localsend-drop-{os.getuid()}"))
-RUNTIME_DIR = RUNTIME_BASE / "localsend-drop"
+_XDG_RUNTIME = os.environ.get("XDG_RUNTIME_DIR")
+if _XDG_RUNTIME and Path(_XDG_RUNTIME).is_dir():
+    RUNTIME_DIR = Path(_XDG_RUNTIME) / "localsend-drop"
+else:
+    RUNTIME_DIR = STATE_DIR / "runtime"
 STATE_FILE = RUNTIME_DIR / "state.json"
 CTL_SOCKET = RUNTIME_DIR / "ctl.sock"
 
 SERVICE_NAME = "localsend-drop.service"
+MAX_PENDING_PROMPTS = 4
+MAX_ACTIVE_SESSIONS = 16
+MAX_FILES_PER_SESSION = 500
+SESSION_TTL_SECONDS = 1800
 
 
 def ensure_dirs() -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    for d in (CONFIG_DIR, DATA_DIR, STATE_DIR, RUNTIME_DIR):
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
@@ -167,7 +178,7 @@ def ensure_certificate() -> tuple[Path, Path, str]:
             "-subj",
             "/CN=LocalSend User/O=LocalSend",
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=0o077)
         os.chmod(KEY_FILE, 0o600)
         os.chmod(CERT_FILE, 0o644)
 
@@ -319,8 +330,9 @@ def show_received_notification(sender_alias: str, saved_paths: list[Path], text_
                         "notify-send",
                         "-a", "LocalSend",
                         "-i", NOTIFY_ICON,
+                        "--",
                         f"Text from {sender_alias}",
-                        f"Copied to clipboard: {snippet}",
+                        html.escape(f"Copied to clipboard: {snippet}"),
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -340,8 +352,9 @@ def show_received_notification(sender_alias: str, saved_paths: list[Path], text_
                         "--wait",
                         "--action=open=Open",
                         "--action=folder=Show Folder",
+                        "--",
                         f"Received from {sender_alias}",
-                        body,
+                        html.escape(body),
                     ],
                     capture_output=True,
                     text=True,
@@ -362,8 +375,9 @@ def show_received_notification(sender_alias: str, saved_paths: list[Path], text_
                         "-i", NOTIFY_ICON,
                         "--wait",
                         "--action=folder=Open Folder",
+                        "--",
                         f"Received from {sender_alias}",
-                        body,
+                        html.escape(body),
                     ],
                     capture_output=True,
                     text=True,
@@ -384,7 +398,7 @@ def show_received_notification(sender_alias: str, saved_paths: list[Path], text_
 def send_simple_notification(title: str, body: str, urgency: str = "normal") -> None:
     try:
         subprocess.Popen(
-            ["notify-send", "-a", "LocalSend", "-i", NOTIFY_ICON, "-u", urgency, title, body],
+            ["notify-send", "-a", "LocalSend", "-i", NOTIFY_ICON, "-u", urgency, "--", title, html.escape(body)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -431,11 +445,12 @@ def dbus_notify(
                 "--dest", "org.freedesktop.Notifications",
                 "--object-path", "/org/freedesktop/Notifications",
                 "--method", "org.freedesktop.Notifications.Notify",
+                "--",
                 "LocalSend",
                 str(int(replaces_id)),
                 "",
                 summary,
-                body,
+                html.escape(body),
                 act_gv,
                 hints_gv,
                 str(int(timeout_ms)),
@@ -1034,6 +1049,7 @@ class LocalSendDaemon:
             except OSError:
                 break
             try:
+                conn.settimeout(2.0)
                 raw = conn.recv(4096).decode("utf-8", errors="ignore").strip()
                 cmd = json.loads(raw) if raw else {}
                 action = cmd.get("action", "")
@@ -1101,8 +1117,9 @@ class LocalSendDaemon:
             "--action=accept=Accept",
             "--action=always=Always Accept",
             "--action=reject=Reject",
+            "--",
             f"LocalSend from {sender_label}",
-            body,
+            html.escape(body),
         ]
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -1425,6 +1442,23 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
         if not files:
             self.send_json(400, {"message": "No files"})
             return
+        if len(files) > MAX_FILES_PER_SESSION:
+            self.send_json(413, {"message": "Too many files in transfer"})
+            return
+
+        # Prune expired sessions and enforce concurrent session / consent prompt caps.
+        now_ts = time.time()
+        with self.daemon.lock:
+            expired = [
+                sid for sid, sess in self.daemon.sessions.items()
+                if now_ts - float(sess.get("createdAt") or 0) > SESSION_TTL_SECONDS
+            ]
+            for sid in expired:
+                self.daemon.sessions.pop(sid, None)
+            if len(self.daemon.sessions) >= MAX_ACTIVE_SESSIONS:
+                self.send_json(429, {"message": "Too many active transfers"})
+                return
+            pending_count = len(self.daemon.pending_prompts)
 
         # Validate declared file sizes before prompting the user so accepted byte limits are exact.
         total_declared = 0
@@ -1458,6 +1492,9 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
         trusted = self.daemon.is_remembered(sender_fp)
 
         if not (trusted or auto_all):
+            if pending_count >= MAX_PENDING_PROMPTS:
+                self.send_json(429, {"message": "Too many pending transfer prompts"})
+                return
             prompt_key = f"{client_ip}:{secrets.token_hex(4)}"
             choice = self.daemon.ask_user_consent(sender_info, files, prompt_key)
             if choice == "reject":
@@ -2276,14 +2313,19 @@ def main(argv: list[str]) -> int:
     if cmd == "open":
         if not args:
             return 1
-        subprocess.Popen(["xdg-open", args[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = Path(os.path.expanduser(args[0])).resolve()
+        if not p.is_file():
+            return 1
+        subprocess.Popen(["xdg-open", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return 0
 
     if cmd == "open-folder":
         if not args:
             return 1
-        p = Path(args[0])
+        p = Path(os.path.expanduser(args[0])).resolve()
         target_dir = p.parent if p.is_file() else p
+        if not target_dir.is_dir():
+            return 1
         subprocess.Popen(["xdg-open", str(target_dir)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return 0
 

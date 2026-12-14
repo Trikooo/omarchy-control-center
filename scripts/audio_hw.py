@@ -201,19 +201,20 @@ def probe() -> dict:
 def main() -> int:
     args = sys.argv[1:]
     if len(args) >= 4 and args[0] == "set":
-        card_idx = args[1]
-        numid = args[2]
-        val = args[3]
-        try:
-            subprocess.run(
-                ["amixer", "-c", str(card_idx), "cset", f"numid={numid}", str(val)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=1.5,
-                check=False,
-            )
-        except Exception:
-            pass
+        card_idx = args[1].strip()
+        numid = args[2].strip()
+        val = args[3].strip()
+        if card_idx.isdigit() and numid.isdigit() and re.fullmatch(r"[A-Za-z0-9_. +-]{1,32}", val):
+            try:
+                subprocess.run(
+                    ["amixer", "-c", card_idx, "cset", f"numid={numid}", "--", val],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                    check=False,
+                )
+            except Exception:
+                pass
     print(json.dumps(probe(), ensure_ascii=False))
     return 0
 

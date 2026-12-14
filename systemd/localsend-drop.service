@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/.local/share/localsend-drop/localsend_drop.py daemon
+ExecStart=/usr/bin/python3 %h/.config/omarchy/plugins/trikoo.control-center/scripts/localsend_drop.py daemon
 Restart=on-failure
 RestartSec=2
 

@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
 
 
 def _run(cmd: list[str], timeout: float = 2.0) -> str:
@@ -219,14 +222,16 @@ def main() -> int:
         print(json.dumps(inspect_wifi(args[1]), ensure_ascii=False))
         return 0
     if action == "set-autoconnect" and len(args) >= 3:
-        uuid, val = args[1], args[2]
-        _run(["nmcli", "connection", "modify", uuid, "connection.autoconnect", "yes" if val == "yes" else "no"])
+        uuid, val = args[1].strip(), args[2].strip()
+        if _UUID_RE.fullmatch(uuid):
+            _run(["nmcli", "connection", "modify", "--", uuid, "connection.autoconnect", "yes" if val == "yes" else "no"])
         ssid = args[3] if len(args) >= 4 else ""
         print(json.dumps(inspect_wifi(ssid) if ssid else {}, ensure_ascii=False))
         return 0
     if action == "set-metered" and len(args) >= 3:
-        uuid, val = args[1], args[2]
-        _run(["nmcli", "connection", "modify", uuid, "connection.metered", "yes" if val == "yes" else "no"])
+        uuid, val = args[1].strip(), args[2].strip()
+        if _UUID_RE.fullmatch(uuid):
+            _run(["nmcli", "connection", "modify", "--", uuid, "connection.metered", "yes" if val == "yes" else "no"])
         ssid = args[3] if len(args) >= 4 else ""
         print(json.dumps(inspect_wifi(ssid) if ssid else {}, ensure_ascii=False))
         return 0

@@ -21,14 +21,27 @@ A customizable Control Center bar widget for Omarchy.
 omarchy plugin add https://github.com/Trikooo/omarchy-control-center.git --enable
 ```
 
-If you want the LocalSend background receiver daemon to start on login:
+If you want the LocalSend background receiver service to run on login, install the unit file (it runs `scripts/localsend_drop.py` directly from the plugin directory):
 
 ```sh
-mkdir -p ~/.local/share/localsend-drop ~/.config/systemd/user
-install -Dm755 ~/.config/omarchy/plugins/trikoo.control-center/scripts/localsend_drop.py ~/.local/share/localsend-drop/localsend_drop.py
 install -Dm644 ~/.config/omarchy/plugins/trikoo.control-center/systemd/localsend-drop.service ~/.config/systemd/user/localsend-drop.service
 systemctl --user daemon-reload
 systemctl --user enable --now localsend-drop.service
+```
+
+## Update
+
+```sh
+omarchy plugin update trikoo.control-center
+```
+
+If you enabled the optional LocalSend service, refresh the unit file and restart the service so it runs the updated receiver (if you previously copied `localsend_drop.py` into `~/.local/share/localsend-drop/`, you can remove that old copy):
+
+```sh
+install -Dm644 ~/.config/omarchy/plugins/trikoo.control-center/systemd/localsend-drop.service ~/.config/systemd/user/localsend-drop.service
+systemctl --user daemon-reload
+systemctl --user restart localsend-drop.service
+rm -f ~/.local/share/localsend-drop/localsend_drop.py ~/.local/share/localsend-drop/localsend-drop-symbolic.svg
 ```
 
 ## Remove
@@ -37,12 +50,12 @@ systemctl --user enable --now localsend-drop.service
 omarchy plugin remove trikoo.control-center
 ```
 
-If you installed the optional LocalSend service and want to remove it too:
+If you enabled the optional LocalSend service and want to remove it too:
 
 ```sh
 systemctl --user disable --now localsend-drop.service
 rm -f ~/.config/systemd/user/localsend-drop.service
-rm -rf ~/.local/share/localsend-drop
+rm -rf ~/.local/share/localsend-drop ~/.config/localsend-drop ~/.local/state/localsend-drop
 systemctl --user daemon-reload
 ```
 

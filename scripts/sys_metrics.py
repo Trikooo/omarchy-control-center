@@ -13,7 +13,13 @@ import sys
 import time
 from pathlib import Path
 
-PREV_CPU_FILE = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "trikoo-cc-cpu.json"
+_RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR")
+if _RUNTIME_DIR and Path(_RUNTIME_DIR).is_dir():
+    PREV_CPU_FILE = Path(_RUNTIME_DIR) / "trikoo-cc-cpu.json"
+else:
+    _FALLBACK_STATE = Path.home() / ".local" / "state" / "omarchy"
+    _FALLBACK_STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    PREV_CPU_FILE = _FALLBACK_STATE / "trikoo-cc-cpu.json"
 
 
 class _NvmlUtilization(ctypes.Structure):

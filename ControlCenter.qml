@@ -901,12 +901,18 @@ Panel {
 
   function applyMonitorHdr(mon, opts) {
     if (!mon || !mon.name) return
-    var info = monitorHdrMap[mon.name] || ({})
+    var monName = String(mon.name).trim()
+    if (!/^[A-Za-z0-9._-]+$/.test(monName)) return
+    var info = monitorHdrMap[monName] || ({})
     var prefs = Object.assign({}, hdrPrefs, opts || ({}))
     var wantOn = opts && opts.enabled !== undefined ? !!opts.enabled : true
-    var mode = mon.currentRes + "@" + mon.refreshWhole
-    var scale = mon.scale || "1"
-    var pos = (info.x !== undefined && info.y !== undefined) ? (String(info.x) + "x" + String(info.y)) : "auto"
+    var mode = String(mon.currentRes || "") + "@" + String(mon.refreshWhole || "")
+    if (!/^\d+x\d+@\d+(?:\.\d+)?$/.test(mode)) return
+    var scaleNum = Number(mon.scale || 1)
+    if (!isFinite(scaleNum) || scaleNum <= 0 || scaleNum > 8) scaleNum = 1
+    var scale = String(scaleNum)
+    var pos = (info.x !== undefined && info.y !== undefined) ? (String(Math.round(Number(info.x))) + "x" + String(Math.round(Number(info.y)))) : "auto"
+    if (!/^(?:auto|-?\d+x-?\d+)$/.test(pos)) pos = "auto"
     var lua = ""
     hdrUserEditUntil = Date.now() + 1400
     var mapCopy = Object.assign({}, monitorHdrMap)
@@ -1673,7 +1679,9 @@ Panel {
 
   FileView {
     id: lsStateWatcher
-    path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp/localsend-drop-1000") + "/localsend-drop/state.json"
+    path: Quickshell.env("XDG_RUNTIME_DIR")
+      ? (Quickshell.env("XDG_RUNTIME_DIR") + "/localsend-drop/state.json")
+      : (root.homeDir + "/.local/state/localsend-drop/runtime/state.json")
     watchChanges: true
     printErrors: false
     onLoaded: {
