@@ -1,19 +1,19 @@
 # Omarchy Control Center
 
-A customizable Control Center bar widget for Omarchy.
+A macOS-style Control Center for Omarchy.
 
 ![Preview](preview.png)
 
-## What's in it
+## What it does
 
-- **Layout customization (`Edit Controls`)**: reorder sections by dragging or using the arrow buttons, show/hide individual widgets and tiles, pick Now Playing visibility (`Auto`, `Always`, `Hidden`), and toggle shortcuts. Saved to `~/.config/omarchy/control-center.json`.
-- **System**: live CPU/GPU graph, per-thread bar graph, network RX/TX graph, RAM/VRAM/disk bars, top processes sortable by CPU or RAM with quick kill, and laptop power profiles (hidden on desktops).
-- **Display & HDR**: reads monitor EDID size and PPI to suggest scale + interface text size, "Looks like" scale tiles, custom Hyprland scale stepper, resolution and refresh rate pickers, Night Light warmth (`2500K` to `5500K`), and an HDR sub-page (`Off`, fullscreen `Auto`, or `Always On` with SDR white level, brightness, saturation, Gamma 2.2, and black floor controls).
-- **Sound**: output and input device switching with clean naming, per-app volume sliders, live PipeWire mic meter, quick mic mute button on the main card, and hardware toggles for USB audio interfaces via ALSA (phantom power, AIR, direct monitor, pad, line/inst) when supported.
-- **Wi-Fi & Network**: live ping/throughput/IP stats, QR share and speed test shortcuts, Wi-Fi band and DNS provider switcher (`DHCP`, `Cloudflare`, `Google`, `Custom`), and a per-network details page (radio, channel, link rate, BSSID, IPv4/IPv6, DNS, password reveal/copy, auto-connect, metered, forget).
-- **Bluetooth**: grouped into Connected (with battery level), Paired (with forget), and Nearby.
-- **LocalSend**: built-in LocalSend v2.1 sender/receiver managed directly by the plugin (no separate service setup needed), with auto-start on login, trusted device auto-accept, desktop accept/reject notifications, and a floating transfer progress bar.
-- **Navigation**: supports mouse back/forward side buttons, `Alt+Left`/`Alt+Right`, `Esc`, and single-key shortcuts (`w`, `b`, `l`, `s`, `d`, `a`, `n`, `m`, `,`).
+- **Make it yours**: Drag widgets to reorder them, hide anything you don't use, and choose when the media player shows up.
+- **Live system monitor**: See CPU, GPU, memory, disk, and network activity at a glance, sort top apps by CPU or RAM, and close misbehaving ones right from the panel.
+- **Smart display & HDR controls**: Detects your monitor's physical size and suggests the sharpest scaling and text size with one click. Also lets you change resolution, refresh rate, Night Light warmth, and HDR (including fullscreen Auto-HDR and brightness tuning so desktop apps never look dim or washed out).
+- **Better sound controls**: Clean device names, per-app volume sliders, a live mic level meter, a one-click mic mute button on the main screen, and hardware switches (like +48V phantom power, AIR, and direct monitor) when you plug in a USB audio interface.
+- **Full Wi-Fi & network panel**: Live ping, speed, and IP info, one-click Wi-Fi QR sharing and speed tests, quick DNS switching (DHCP, Cloudflare, Google, Custom), and a details page for any network where you can reveal or copy saved passwords, toggle auto-connect, or forget it.
+- **Cleaner Bluetooth**: Splits devices into Connected (with battery bars), Paired, and Nearby so finding and managing devices is fast.
+- **AirDrop-like LocalSend built in**: Send and receive files with your phone or other devices right from the panel, get native Accept/Reject notifications, remember trusted devices for automatic acceptance, and watch transfers finish in a floating progress bar. No extra setup needed.
+- **Fast navigation**: Use your mouse's back and forward side buttons just like a browser, or jump around with keyboard shortcuts (`w`, `b`, `l`, `s`, `d`, `a`, `n`, `m`, `,`, `Esc`, `Alt+Left`/`Alt+Right`).
 
 ## Install
 
@@ -42,10 +42,10 @@ rm -rf ~/.config/localsend-drop ~/.local/share/localsend-drop ~/.local/state/loc
 
 ## Dependencies
 
-Most tools ship with a standard Omarchy install:
+Most of these come with a standard Omarchy install:
 
-- **Required**: `omarchy-shell` (Quickshell), `hyprland` (`hyprctl`), `python3`, `networkmanager` (`nmcli`), `pipewire` / `wireplumber` (`wpctl`, `pw-record`), `wl-clipboard` (`wl-copy`), `bluez`
-- **Optional**: `alsa-utils` (`amixer`) for USB audio interface DSP switches, `hyprsunset` for Night Light temperature control, `nvidia-utils` (`libnvidia-ml.so.1`) for NVIDIA GPU metrics, `btop` for the "Open btop" button
+- **Required**: `omarchy-shell`, `hyprland`, `python3`, `networkmanager`, `pipewire` / `wireplumber`, `wl-clipboard`, `bluez`
+- **Optional**: `alsa-utils` (USB audio interface switches), `hyprsunset` (Night Light warmth), `nvidia-utils` (NVIDIA GPU stats), `btop` ("Open btop" button)
 
 ## License & Credits
 
