@@ -15,11 +15,13 @@ from __future__ import annotations
 import hashlib
 import http.client
 import http.server
+import io
 import json
 import mimetypes
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import socketserver
@@ -1171,8 +1173,12 @@ class LocalSendDaemon:
 
 MAX_CONCURRENT_HANDLERS = 32
 TLS_HANDSHAKE_TIMEOUT = 10.0
+HEADER_DEADLINE = 15.0
 REQUEST_IO_TIMEOUT = 30.0
 UPLOAD_IO_TIMEOUT = 60.0
+UPLOAD_MIN_DEADLINE = 60.0
+UPLOAD_MAX_DEADLINE = 1800.0
+UPLOAD_BYTES_PER_SEC_FLOOR = 1024 * 1024  # 1 MiB/s minimum budget for total upload deadline
 JSON_BODY_MAX_BYTES = 2 * 1024 * 1024
 JSON_BODY_DEADLINE = 15.0
 MAX_CHUNK_LINE_BYTES = 1024
@@ -1182,6 +1188,57 @@ MAX_SESSION_BYTES = 20 * 1024 * 1024 * 1024
 
 class _PayloadTooLargeError(Exception):
     pass
+
+
+def _do_tls_handshake_with_deadline(conn: ssl.SSLSocket, deadline: float) -> None:
+    """Drive TLS handshake with a strict total elapsed-time deadline."""
+    conn.setblocking(False)
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("TLS handshake deadline exceeded")
+            try:
+                conn.do_handshake()
+                return
+            except ssl.SSLWantReadError:
+                r, _, _ = select.select([conn], [], [], left)
+                if not r:
+                    raise TimeoutError("TLS handshake deadline exceeded")
+            except ssl.SSLWantWriteError:
+                _, w, _ = select.select([], [conn], [], left)
+                if not w:
+                    raise TimeoutError("TLS handshake deadline exceeded")
+    finally:
+        conn.setblocking(True)
+
+
+class _DeadlineRawStream(io.RawIOBase):
+    """Raw socket reader enforcing an absolute monotonic deadline on every recv()."""
+
+    def __init__(self, sock: socket.socket, deadline: float, io_timeout: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._io_timeout = io_timeout
+
+    def set_deadline(self, deadline: float, io_timeout: float) -> None:
+        self._deadline = deadline
+        self._io_timeout = io_timeout
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Request deadline exceeded")
+        self._sock.settimeout(min(self._io_timeout, left))
+        try:
+            return self._sock.recv_into(b)
+        except (TimeoutError, socket.timeout) as exc:
+            if time.monotonic() >= self._deadline:
+                raise TimeoutError("Request deadline exceeded") from exc
+            raise
 
 
 class ThreadingHTTPSServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -1216,11 +1273,10 @@ class ThreadingHTTPSServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         conn = request
         try:
-            # Perform TLS handshake inside the worker thread with an explicit deadline
-            # so slow or malicious peers never block the main accept() loop.
+            # Perform TLS handshake inside the worker thread with a strict total elapsed
+            # deadline so slow or malicious peers never block the main accept() loop.
             conn = self.ssl_ctx.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
-            conn.settimeout(TLS_HANDSHAKE_TIMEOUT)
-            conn.do_handshake()
+            _do_tls_handshake_with_deadline(conn, time.monotonic() + TLS_HANDSHAKE_TIMEOUT)
             conn.settimeout(REQUEST_IO_TIMEOUT)
             self.finish_request(conn, client_address)
         except Exception:
@@ -1235,8 +1291,39 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
     timeout = REQUEST_IO_TIMEOUT
 
     def setup(self) -> None:
-        self.connection.settimeout(REQUEST_IO_TIMEOUT)
-        super().setup()
+        self.connection.settimeout(HEADER_DEADLINE)
+        self._raw_rfile = _DeadlineRawStream(
+            self.connection,
+            time.monotonic() + HEADER_DEADLINE,
+            min(REQUEST_IO_TIMEOUT, HEADER_DEADLINE),
+        )
+        self.rfile = io.BufferedReader(self._raw_rfile, buffer_size=65536)
+        self.wfile = self.connection.makefile("wb", self.wbufsize)
+        self.close_connection = True
+
+    def handle_one_request(self) -> None:
+        # Enforce a strict elapsed deadline covering the request line and all headers,
+        # and close after a single request so keep-alive cannot pin worker slots.
+        self._raw_rfile.set_deadline(
+            time.monotonic() + HEADER_DEADLINE,
+            min(REQUEST_IO_TIMEOUT, HEADER_DEADLINE),
+        )
+        try:
+            super().handle_one_request()
+        finally:
+            self.close_connection = True
+
+    def finish(self) -> None:
+        try:
+            if not self.wfile.closed:
+                self.wfile.flush()
+        except Exception:
+            pass
+        for stream in (self.wfile, self.rfile):
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     def log_message(self, format: str, *args: Any) -> None:
         # Quiet logging; uncomment for debugging
@@ -1270,14 +1357,13 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
         if length <= 0 or length > JSON_BODY_MAX_BYTES:
             return None
         deadline = time.monotonic() + JSON_BODY_DEADLINE
+        self._raw_rfile.set_deadline(deadline, REQUEST_IO_TIMEOUT)
         chunks: list[bytes] = []
         remaining = length
         try:
             while remaining > 0:
-                left = deadline - time.monotonic()
-                if left <= 0:
+                if time.monotonic() >= deadline:
                     return None
-                self.connection.settimeout(min(REQUEST_IO_TIMEOUT, left))
                 buf = self.rfile.read(min(65536, remaining))
                 if not buf:
                     return None
@@ -1285,11 +1371,6 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                 remaining -= len(buf)
         except (TimeoutError, socket.timeout, OSError):
             return None
-        finally:
-            try:
-                self.connection.settimeout(REQUEST_IO_TIMEOUT)
-            except Exception:
-                pass
         try:
             parsed = json.loads(b"".join(chunks).decode("utf-8"))
             return parsed if isinstance(parsed, dict) else None
@@ -1503,7 +1584,13 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(413, {"message": "File exceeds accepted size"})
                 return
 
-        self.connection.settimeout(UPLOAD_IO_TIMEOUT)
+        # Total elapsed-time deadline for this file upload (60s base + 1s/MiB, capped at 30 min).
+        upload_deadline_secs = min(
+            UPLOAD_MAX_DEADLINE,
+            max(UPLOAD_MIN_DEADLINE, (max_allowed / UPLOAD_BYTES_PER_SEC_FLOOR) + UPLOAD_MIN_DEADLINE),
+        )
+        upload_deadline = time.monotonic() + upload_deadline_secs
+        self._raw_rfile.set_deadline(upload_deadline, UPLOAD_IO_TIMEOUT)
         save_dir.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=".localsend-", suffix=".part", dir=str(save_dir))
         tmp_path = Path(tmp_name)
@@ -1526,6 +1613,8 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
 
         def _write_checked(out_f: Any, buf: bytes) -> None:
             nonlocal written
+            if time.monotonic() >= upload_deadline:
+                raise TimeoutError("Upload deadline exceeded")
             next_written = written + len(buf)
             if next_written > max_allowed:
                 raise _PayloadTooLargeError("File exceeds accepted size")
