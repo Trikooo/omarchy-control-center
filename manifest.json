@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
   "id": "trikoo.control-center",
-  "name": "Control Center",
+  "name": "Omarchy Control Center",
   "version": "2.0.0",
   "author": "Trikooo",
   "license": "MIT",
-  "description": "macOS-inspired Control Center for Omarchy with live CPU/GPU telemetry, EDID-smart Display & HDR controls, smart Audio & USB DSP, full Wi-Fi inspector, Bluetooth, native LocalSend receiver/sender, and customizable layout.",
+  "description": "Customizable Control Center widget for Omarchy with system telemetry, display/HDR settings, audio/USB DSP controls, Wi-Fi inspector, Bluetooth, and LocalSend.",
   "kinds": [
     "bar-widget"
   ],
@@ -13,8 +13,8 @@
     "barWidget": "ControlCenter.qml"
   },
   "barWidget": {
-    "displayName": "Control Center",
-    "description": "Customizable Control Center with telemetry, Display/HDR, Audio/DSP, Wi-Fi inspector, Bluetooth, and LocalSend.",
+    "displayName": "Omarchy Control Center",
+    "description": "Control Center with live system graphs, display and HDR controls, audio and USB DSP, Wi-Fi details, Bluetooth, LocalSend, and customizable layout.",
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right",

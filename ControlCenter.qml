@@ -373,7 +373,7 @@ Panel {
   // =========================================================================
   // LOCALSEND STATE
   // =========================================================================
-  readonly property string lsCliScript: homeDir + "/.local/share/localsend-drop/localsend_drop.py"
+  readonly property string lsCliScript: pluginDir + "/scripts/localsend_drop.py"
   property bool lsRunning: false
   property bool lsAutostart: false
   property string lsAlias: ""
