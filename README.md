@@ -27,6 +27,15 @@ omarchy plugin add https://github.com/Trikooo/omarchy-control-center.git --enabl
 omarchy plugin update trikoo.control-center
 ```
 
+If you previously installed the old `localsend-drop.service` user unit from an earlier version, stop and remove it before using the built-in receiver:
+
+```sh
+systemctl --user disable --now localsend-drop.service
+rm -f ~/.config/systemd/user/localsend-drop.service ~/.local/share/localsend-drop/localsend_drop.py ~/.local/share/localsend-drop/localsend-drop-symbolic.svg
+systemctl --user daemon-reload
+omarchy restart shell
+```
+
 ## Remove
 
 ```sh

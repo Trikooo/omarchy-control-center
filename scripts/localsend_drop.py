@@ -63,6 +63,7 @@ else:
 STATE_FILE = RUNTIME_DIR / "state.json"
 CTL_SOCKET = RUNTIME_DIR / "ctl.sock"
 LOCK_FILE = RUNTIME_DIR / "daemon.lock"
+DAEMON_REV = 2
 
 MAX_PENDING_PROMPTS = 4
 MAX_ACTIVE_SESSIONS = 16
@@ -1065,7 +1066,7 @@ class LocalSendDaemon:
                     self.write_state()
                     conn.sendall(b'{"ok":true}\n')
                 elif action == "ping":
-                    conn.sendall(b'{"ok":true}\n')
+                    conn.sendall(json.dumps({"ok": True, "rev": DAEMON_REV}).encode("utf-8") + b"\n")
                 elif action == "stop":
                     conn.sendall(b'{"ok":true}\n')
                     self.stop_event.set()
@@ -1865,23 +1866,39 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
 # CLIENT / CLI HELPERS
 # =============================================================================
 
-def send_ctl(action: str) -> bool:
+def send_ctl_json(action: str) -> dict[str, Any] | None:
     if not CTL_SOCKET.exists():
-        return False
+        return None
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(2.0)
         sock.connect(str(CTL_SOCKET))
         sock.sendall(json.dumps({"action": action}).encode("utf-8"))
-        sock.recv(1024)
+        raw = sock.recv(1024).decode("utf-8", errors="ignore").strip()
         sock.close()
-        return True
+        parsed = json.loads(raw) if raw else {}
+        return parsed if isinstance(parsed, dict) else {"ok": True}
     except Exception:
-        return False
+        return None
+
+
+def send_ctl(action: str) -> bool:
+    return send_ctl_json(action) is not None
+
+
+def probe_daemon_rev() -> int:
+    """Return running daemon revision (>=1), 0 if legacy (no rev), or -1 if stopped."""
+    res = send_ctl_json("ping")
+    if res is None:
+        return -1
+    try:
+        return int(res.get("rev") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def is_service_running() -> bool:
-    return send_ctl("ping")
+    return probe_daemon_rev() >= 0
 
 
 def is_autostart_enabled() -> bool:
@@ -1909,7 +1926,13 @@ def _stop_running_daemon() -> None:
 def get_status() -> dict[str, Any]:
     cfg = load_config()
     _, _, fp = ensure_certificate()
-    running = is_service_running()
+    rev = probe_daemon_rev()
+    running = rev >= 0
+    legacy_warning = (
+        "Old localsend-drop.service is still running. Disable it (see README Update) and restart the shell."
+        if (running and rev < DAEMON_REV)
+        else ""
+    )
     autostart = is_autostart_enabled()
 
     if running and STATE_FILE.exists():
@@ -1919,6 +1942,8 @@ def get_status() -> dict[str, Any]:
             if isinstance(state, dict):
                 state["running"] = True
                 state["autostart"] = autostart
+                if legacy_warning and not state.get("error"):
+                    state["error"] = legacy_warning
                 rx_transfers = [
                     t for t in (state.get("activeTransfers") or [])
                     if t.get("direction") == "receive"
@@ -1944,7 +1969,7 @@ def get_status() -> dict[str, Any]:
         "remembered": cfg.get("remembered", []),
         "recent": load_history()[:10],
         "activeTransfers": collect_outbound_transfers(),
-        "error": "",
+        "error": legacy_warning,
         "updatedAt": int(time.time()),
     }
 
