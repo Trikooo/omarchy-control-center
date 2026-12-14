@@ -1291,6 +1291,7 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
     timeout = REQUEST_IO_TIMEOUT
 
     def setup(self) -> None:
+        self.connection = self.request
         self.connection.settimeout(HEADER_DEADLINE)
         self._raw_rfile = _DeadlineRawStream(
             self.connection,
@@ -1298,7 +1299,10 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
             min(REQUEST_IO_TIMEOUT, HEADER_DEADLINE),
         )
         self.rfile = io.BufferedReader(self._raw_rfile, buffer_size=65536)
-        self.wfile = self.connection.makefile("wb", self.wbufsize)
+        if self.wbufsize == 0:
+            self.wfile = socketserver._SocketWriter(self.connection)
+        else:
+            self.wfile = self.connection.makefile("wb", self.wbufsize)
         self.close_connection = True
 
     def handle_one_request(self) -> None:
