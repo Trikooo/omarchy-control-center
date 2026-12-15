@@ -42,9 +42,31 @@ class NvmlReader:
         self._power_limit_w = 0
         try:
             lib = ctypes.CDLL("libnvidia-ml.so.1")
+            lib.nvmlInit_v2.argtypes = []
+            lib.nvmlInit_v2.restype = ctypes.c_int
+            lib.nvmlShutdown.argtypes = []
+            lib.nvmlShutdown.restype = ctypes.c_int
+            lib.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            lib.nvmlDeviceGetHandleByIndex_v2.restype = ctypes.c_int
+            lib.nvmlDeviceGetName.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint]
+            lib.nvmlDeviceGetName.restype = ctypes.c_int
+            lib.nvmlDeviceGetEnforcedPowerLimit.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+            lib.nvmlDeviceGetEnforcedPowerLimit.restype = ctypes.c_int
+            lib.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlUtilization)]
+            lib.nvmlDeviceGetUtilizationRates.restype = ctypes.c_int
+            lib.nvmlDeviceGetTemperature.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
+            lib.nvmlDeviceGetTemperature.restype = ctypes.c_int
+            lib.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
+            lib.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+            lib.nvmlDeviceGetPowerUsage.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+            lib.nvmlDeviceGetPowerUsage.restype = ctypes.c_int
+            lib.nvmlDeviceGetClockInfo.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
+            lib.nvmlDeviceGetClockInfo.restype = ctypes.c_int
+
             if lib.nvmlInit_v2() != 0:
                 return
             if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(self._dev)) != 0:
+                lib.nvmlShutdown()
                 return
             buf = ctypes.create_string_buffer(96)
             if lib.nvmlDeviceGetName(self._dev, buf, 96) == 0:
@@ -56,6 +78,21 @@ class NvmlReader:
             self._lib = lib
         except Exception:
             self._lib = None
+
+    def close(self) -> None:
+        lib = self._lib
+        if lib is not None:
+            self._lib = None
+            try:
+                lib.nvmlShutdown()
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def read(self) -> dict:
         if not self._lib:

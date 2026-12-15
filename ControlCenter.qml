@@ -308,7 +308,7 @@ Panel {
     var payload = JSON.stringify(clean, null, 2)
     Quickshell.execDetached([
       "/usr/bin/python3", "-c",
-      "import os, sys, tempfile; p = sys.argv[1]; d = os.path.dirname(p); os.makedirs(d, exist_ok=True); fd, tmp = tempfile.mkstemp(dir=d, prefix='.cc-'); os.write(fd, sys.argv[2].encode('utf-8')); os.close(fd); os.replace(tmp, p)",
+      "import os, sys, tempfile\np = sys.argv[1]; d = os.path.dirname(p); os.makedirs(d, exist_ok=True)\nfd, tmp = tempfile.mkstemp(dir=d, prefix='.cc-')\ntry:\n  with os.fdopen(fd, 'wb') as f:\n    f.write(sys.argv[2].encode('utf-8'))\n    f.flush(); os.fsync(f.fileno())\n  os.replace(tmp, p)\nexcept Exception:\n  try: os.unlink(tmp)\n  except OSError: pass\n  raise",
       root.layoutConfigPath,
       payload
     ])
@@ -951,7 +951,7 @@ Panel {
         sdrSaturation: sat,
         sdrEotf: eotf
       }
-      mapCopy[mon.name] = Object.assign({}, info, {
+      mapCopy[monName] = Object.assign({}, info, {
         capable: true,
         cm: cm,
         enabled: true,
@@ -965,7 +965,7 @@ Panel {
         hdrAutoMode = 0
         Quickshell.execDetached(["hyprctl", "eval", "hl.config({ render = { cm_auto_hdr = 0 } })"])
       }
-      lua = "hl.monitor({ output = \"" + String(mon.name) + "\", mode = \"" + mode + "\", position = \"" + pos + "\", scale = " + scale
+      lua = "hl.monitor({ output = \"" + monName + "\", mode = \"" + mode + "\", position = \"" + pos + "\", scale = " + scale
         + ", cm = \"" + cm + "\", bitdepth = 10"
         + ", sdr_max_luminance = " + maxLum
         + ", sdr_min_luminance = " + minLum
@@ -973,7 +973,7 @@ Panel {
         + ", sdrsaturation = " + sat
         + ", sdr_eotf = \"" + eotf + "\" })"
     } else {
-      mapCopy[mon.name] = Object.assign({}, info, {
+      mapCopy[monName] = Object.assign({}, info, {
         cm: "srgb",
         enabled: false,
         sdrMaxLuminance: 80,
@@ -982,7 +982,7 @@ Panel {
         sdrSaturation: 1.0
       })
       monitorHdrMap = mapCopy
-      lua = "hl.monitor({ output = \"" + String(mon.name) + "\", mode = \"" + mode + "\", position = \"" + pos + "\", scale = " + scale
+      lua = "hl.monitor({ output = \"" + monName + "\", mode = \"" + mode + "\", position = \"" + pos + "\", scale = " + scale
         + ", cm = \"srgb\", bitdepth = 8, sdr_max_luminance = 80, sdr_min_luminance = 0.2, sdrbrightness = 1, sdrsaturation = 1, sdr_eotf = \"default\" })"
     }
     runMonitorAction(["hyprctl", "eval", lua])
@@ -1110,7 +1110,7 @@ Panel {
       return
     }
     if (typeof row.netObj.connect === "function") row.netObj.connect()
-    else Quickshell.execDetached(["nmcli", "device", "wifi", "connect", row.ssid])
+    else Quickshell.execDetached(["nmcli", "device", "wifi", "connect", "--", String(row.ssid)])
   }
 
   function forgetWifiRow(row) {
@@ -1197,11 +1197,35 @@ Panel {
   readonly property string wifiInfoScript: pluginDir + "/scripts/wifi_info.py"
   property string wifiDetailSsid: ""
   property var wifiDetail: ({})
+  property string wifiDetailPsk: ""
+  property bool wifiDetailPskPendingCopy: false
 
   function openWifiDetail(ssid) {
     var s = String(ssid || "").trim()
     if (!s) return
+    wifiDetailPsk = ""
+    wifiDetailPskPendingCopy = false
     navigateTo("wifi-detail", { wifiSsid: s })
+  }
+
+  function fetchWifiDetailPsk(copyAfter) {
+    var uuid = String(wifiDetail && wifiDetail.uuid ? wifiDetail.uuid : "").trim()
+    if (!/^[0-9a-fA-F-]{8,64}$/.test(uuid)) return
+    if (wifiDetailPsk !== "") {
+      if (copyAfter) copyNetText(wifiDetailPsk)
+      return
+    }
+    wifiDetailPskPendingCopy = !!copyAfter
+    if (wifiPskProc.running) wifiPskProc.running = false
+    wifiPskProc.command = ["/usr/bin/python3", root.wifiInfoScript, "get-psk", uuid]
+    wifiPskProc.running = true
+  }
+
+  function clearWifiDetailSecrets() {
+    wifiDetailPsk = ""
+    wifiDetailPskPendingCopy = false
+    wifiDetail = ({})
+    wifiDetailSsid = ""
   }
 
   function setWifiDetailAutoConnect(enabled) {
@@ -1231,7 +1255,12 @@ Panel {
     if (wifiDetail && wifiDetail.connected) {
       Quickshell.execDetached(["omarchy-network-wifi", "disconnect"])
     } else {
-      Quickshell.execDetached(["nmcli", "connection", "up", s])
+      var uuid = String(wifiDetail && wifiDetail.uuid ? wifiDetail.uuid : "").trim()
+      if (/^[0-9a-fA-F-]{8,64}$/.test(uuid)) {
+        Quickshell.execDetached(["nmcli", "connection", "up", "uuid", "--", uuid])
+      } else {
+        Quickshell.execDetached(["nmcli", "connection", "up", "id", "--", s])
+      }
     }
     root.currentPage = "wifi"
   }
@@ -1593,11 +1622,19 @@ Panel {
       openRefreshTimer.restart()
     } else {
       openRefreshTimer.stop()
+      clearWifiDetailSecrets()
+      wifiPasswordSsid = ""
+      wifiPasswordText = ""
       if (wifiDevice) wifiDevice.scannerEnabled = false
     }
   }
 
   onCurrentPageChanged: {
+    if (currentPage !== "wifi-detail") {
+      wifiDetailPsk = ""
+      wifiDetailPskPendingCopy = false
+      wifiDetail = ({})
+    }
     if (!opened) return
     if (currentPage !== "wifi" && wifiDevice) wifiDevice.scannerEnabled = false
     if (currentPage === "system") {
@@ -1951,6 +1988,32 @@ Panel {
             root.wifiDetail = parsed
           }
         } catch (e) {}
+      }
+    }
+  }
+
+  Process {
+    id: wifiPskProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var parsed = JSON.parse(String(text || "{}"))
+          var psk = parsed && parsed.psk ? String(parsed.psk) : ""
+          var curUuid = String(root.wifiDetail && root.wifiDetail.uuid ? root.wifiDetail.uuid : "")
+          if (psk && parsed.uuid === curUuid && root.opened && root.currentPage === "wifi-detail") {
+            if (root.wifiDetailPskPendingCopy) {
+              root.wifiDetailPskPendingCopy = false
+              root.copyNetText(psk)
+            } else {
+              root.wifiDetailPsk = psk
+            }
+          } else {
+            root.wifiDetailPskPendingCopy = false
+          }
+        } catch (e) {
+          root.wifiDetailPskPendingCopy = false
+        }
       }
     }
   }

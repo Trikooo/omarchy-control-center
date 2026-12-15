@@ -58,6 +58,8 @@ def _split_nmcli_escaped(line: str) -> list[str]:
 
 def _find_profile_name(ssid: str) -> tuple[str, str]:
     """Return (connection_name, uuid) matching this Wi-Fi SSID if saved."""
+    if not ssid:
+        return "", ""
     raw = _run(["nmcli", "-t", "-f", "NAME,UUID,TYPE", "connection", "show"])
     candidates: list[tuple[str, str]] = []
     for line in raw.splitlines():
@@ -72,7 +74,9 @@ def _find_profile_name(ssid: str) -> tuple[str, str]:
         candidates.append((name, uuid))
     # Fallback: check 802-11-wireless.ssid on each wireless profile
     for name, uuid in candidates:
-        s = _run(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", uuid]).strip()
+        if not _UUID_RE.fullmatch(uuid):
+            continue
+        s = _run(["nmcli", "-g", "802-11-wireless.ssid", "connection", "show", "--", uuid]).strip()
         if s == ssid:
             return name, uuid
     return "", ""
@@ -122,7 +126,7 @@ def inspect_wifi(ssid: str) -> dict:
         "meteredRaw": "unknown",
         "security": ap.get("security", ""),
         "keyMgmt": "",
-        "password": "",
+        "hasPassword": False,
         "bssid": ap.get("bssid", ""),
         "band": "",
         "channel": ap.get("channel", ""),
@@ -151,15 +155,15 @@ def inspect_wifi(ssid: str) -> dict:
         except Exception:
             pass
 
-    if uuid:
-        raw_conn = _run(["nmcli", "-s", "connection", "show", uuid])
+    if uuid and _UUID_RE.fullmatch(uuid):
+        raw_conn = _run(["nmcli", "connection", "show", "--", uuid])
         kv = _parse_kv_lines(raw_conn)
         res["autoConnect"] = _first(kv, "connection.autoconnect", "yes").lower() == "yes"
         metered_raw = _first(kv, "connection.metered", "unknown").lower()
         res["meteredRaw"] = metered_raw
         res["metered"] = metered_raw == "yes"
         res["keyMgmt"] = _first(kv, "802-11-wireless-security.key-mgmt")
-        res["password"] = _first(kv, "802-11-wireless-security.psk")
+        res["hasPassword"] = res["keyMgmt"].lower() in ("wpa-psk", "sae")
         if not res["security"] and res["keyMgmt"]:
             km = res["keyMgmt"].lower()
             res["security"] = {
@@ -190,12 +194,12 @@ def inspect_wifi(ssid: str) -> dict:
             res["ipv6"] = ip6
 
         # Human-readable last connected timestamp
-        ts_raw = _run(["nmcli", "-g", "TIMESTAMP-REAL", "connection", "show", uuid]).strip()
+        ts_raw = _run(["nmcli", "-g", "TIMESTAMP-REAL", "connection", "show", "--", uuid]).strip()
         if ts_raw and ts_raw.lower() != "never":
             res["lastConnected"] = ts_raw
 
-        if iface:
-            dev_raw = _run(["nmcli", "device", "show", iface])
+        if iface and re.fullmatch(r"[A-Za-z0-9._-]{1,32}", iface):
+            dev_raw = _run(["nmcli", "device", "show", "--", iface])
             dkv = _parse_kv_lines(dev_raw)
             res["hwMac"] = _first(dkv, "GENERAL.HWADDR")
             # Pull live dBm / bitrate if active
@@ -212,6 +216,14 @@ def inspect_wifi(ssid: str) -> dict:
     return res
 
 
+def get_psk(uuid: str) -> dict:
+    clean = str(uuid or "").strip()
+    if not _UUID_RE.fullmatch(clean):
+        return {"uuid": "", "psk": ""}
+    psk = _run(["nmcli", "-s", "-g", "802-11-wireless-security.psk", "connection", "show", "--", clean]).strip()
+    return {"uuid": clean, "psk": psk}
+
+
 def main() -> int:
     args = sys.argv[1:]
     if not args:
@@ -220,6 +232,9 @@ def main() -> int:
     action = args[0]
     if action == "inspect" and len(args) >= 2:
         print(json.dumps(inspect_wifi(args[1]), ensure_ascii=False))
+        return 0
+    if action == "get-psk" and len(args) >= 2:
+        print(json.dumps(get_psk(args[1]), ensure_ascii=False))
         return 0
     if action == "set-autoconnect" and len(args) >= 3:
         uuid, val = args[1].strip(), args[2].strip()

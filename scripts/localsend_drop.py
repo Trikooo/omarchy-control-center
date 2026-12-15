@@ -12,12 +12,15 @@ localsend-drop: Lightweight LocalSend v2.1 daemon & CLI for Omarchy Linux.
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import fcntl
 import hashlib
 import html
 import http.client
 import http.server
 import io
+import ipaddress
 import json
 import mimetypes
 import os
@@ -63,12 +66,17 @@ else:
 STATE_FILE = RUNTIME_DIR / "state.json"
 CTL_SOCKET = RUNTIME_DIR / "ctl.sock"
 LOCK_FILE = RUNTIME_DIR / "daemon.lock"
-DAEMON_REV = 2
+DAEMON_REV = 3
 
 MAX_PENDING_PROMPTS = 4
 MAX_ACTIVE_SESSIONS = 16
 MAX_FILES_PER_SESSION = 500
 SESSION_TTL_SECONDS = 1800
+MAX_PEERS = 64
+MAX_JSON_RESP_BYTES = 256 * 1024
+MAX_CLIPBOARD_BYTES = 256 * 1024
+ANNOUNCE_REPLY_COOLDOWN = 5.0
+PEER_STATE_DEBOUNCE_SECONDS = 0.5
 
 
 def ensure_dirs() -> None:
@@ -193,46 +201,448 @@ def ensure_certificate() -> tuple[Path, Path, str]:
 
 _FP_HEX_RE = re.compile(r"^[0-9A-F]{64}$")
 
+# OpenSSL 3 public C API constants (from openssl/ssl.h, openssl/tls1.h, openssl/x509_vfy.h)
+_SSL_FILETYPE_PEM = 1
+_SSL_VERIFY_PEER = 0x01
+_SSL_CTRL_MODE = 33
+_SSL_CTRL_SET_SESS_CACHE_MODE = 44
+_SSL_CTRL_SET_MIN_PROTO_VERSION = 123
+_SSL_MODE_ENABLE_PARTIAL_WRITE = 0x00000001
+_SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER = 0x00000002
+_SSL_SESS_CACHE_OFF = 0x0000
+_SSL_OP_NO_TICKET = 1 << 14
+_SSL_OP_NO_RENEGOTIATION = 1 << 30
+_SSL_MAX_IO_CHUNK = 1 << 20
+_TLS1_2_VERSION = 0x0303
+_SSL_ERROR_NONE = 0
+_SSL_ERROR_WANT_READ = 2
+_SSL_ERROR_WANT_WRITE = 3
+_SSL_ERROR_SYSCALL = 5
+_SSL_ERROR_ZERO_RETURN = 6
 
-def fetch_peer_cert_fingerprint(ip: str, port: int, timeout: float = 2.5) -> str:
-    """Connect to a peer's LocalSend HTTPS listener, complete TLS handshake, and return SHA-256(DER)."""
-    try:
-        p = int(port)
-    except (TypeError, ValueError):
-        return ""
-    if not ip or not (1024 <= p <= 65535):
-        return ""
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    raw_sock: socket.socket | None = None
-    tls_sock: ssl.SSLSocket | None = None
-    try:
-        raw_sock = socket.create_connection((ip, p), timeout=timeout)
-        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=ip, do_handshake_on_connect=False)
-        _do_tls_handshake_with_deadline(tls_sock, time.monotonic() + timeout)
-        der = tls_sock.getpeercert(binary_form=True)
-        if not der:
-            return ""
-        return hashlib.sha256(der).hexdigest().upper()
-    except Exception:
-        return ""
-    finally:
-        for s in (tls_sock, raw_sock):
-            if s is not None:
+# Self-signed leaf certificate chain errors accepted for LocalSend peer certificates.
+# OpenSSL still independently verifies the certificate's own self-signature, validity window,
+# and the TLS 1.2/1.3 CertificateVerify signature proving possession of the private key.
+_ALLOWED_CLIENT_CERT_ERRORS = frozenset({
+    18,  # X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT
+    26,  # X509_V_ERR_INVALID_PURPOSE
+    27,  # X509_V_ERR_CERT_UNTRUSTED
+})
+
+_VERIFY_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+
+
+class _OpenSSLBindings:
+    """Minimal ctypes bindings to system OpenSSL 3 for inbound optional mTLS."""
+
+    _instance: "_OpenSSLBindings | None" = None
+    _init_lock = threading.Lock()
+
+    @classmethod
+    def get(cls) -> "_OpenSSLBindings":
+        with cls._init_lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
+
+    def __init__(self) -> None:
+        ssl_name = "libssl.so.3"
+        crypto_name = "libcrypto.so.3"
+        try:
+            self.libssl = ctypes.CDLL(ssl_name)
+        except OSError:
+            found = ctypes.util.find_library("ssl")
+            if not found:
+                raise RuntimeError("libssl.so.3 not found")
+            self.libssl = ctypes.CDLL(found)
+        try:
+            self.libcrypto = ctypes.CDLL(crypto_name)
+        except OSError:
+            found = ctypes.util.find_library("crypto")
+            if not found:
+                raise RuntimeError("libcrypto.so.3 not found")
+            self.libcrypto = ctypes.CDLL(found)
+
+        s = self.libssl
+        c = self.libcrypto
+
+        s.TLS_server_method.argtypes = []
+        s.TLS_server_method.restype = ctypes.c_void_p
+
+        s.SSL_CTX_new.argtypes = [ctypes.c_void_p]
+        s.SSL_CTX_new.restype = ctypes.c_void_p
+
+        s.SSL_CTX_free.argtypes = [ctypes.c_void_p]
+        s.SSL_CTX_free.restype = None
+
+        s.SSL_CTX_ctrl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        s.SSL_CTX_ctrl.restype = ctypes.c_long
+
+        s.SSL_CTX_set_options.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        s.SSL_CTX_set_options.restype = ctypes.c_uint64
+
+        s.SSL_CTX_use_certificate_chain_file.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        s.SSL_CTX_use_certificate_chain_file.restype = ctypes.c_int
+
+        s.SSL_CTX_use_PrivateKey_file.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        s.SSL_CTX_use_PrivateKey_file.restype = ctypes.c_int
+
+        s.SSL_CTX_check_private_key.argtypes = [ctypes.c_void_p]
+        s.SSL_CTX_check_private_key.restype = ctypes.c_int
+
+        s.SSL_CTX_set_verify.argtypes = [ctypes.c_void_p, ctypes.c_int, _VERIFY_CB_TYPE]
+        s.SSL_CTX_set_verify.restype = None
+
+        s.SSL_CTX_set_verify_depth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        s.SSL_CTX_set_verify_depth.restype = None
+
+        s.SSL_new.argtypes = [ctypes.c_void_p]
+        s.SSL_new.restype = ctypes.c_void_p
+
+        s.SSL_free.argtypes = [ctypes.c_void_p]
+        s.SSL_free.restype = None
+
+        s.SSL_set_fd.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        s.SSL_set_fd.restype = ctypes.c_int
+
+        s.SSL_accept.argtypes = [ctypes.c_void_p]
+        s.SSL_accept.restype = ctypes.c_int
+
+        s.SSL_read.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        s.SSL_read.restype = ctypes.c_int
+
+        s.SSL_write.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        s.SSL_write.restype = ctypes.c_int
+
+        s.SSL_shutdown.argtypes = [ctypes.c_void_p]
+        s.SSL_shutdown.restype = ctypes.c_int
+
+        s.SSL_get_error.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        s.SSL_get_error.restype = ctypes.c_int
+
+        s.SSL_get1_peer_certificate.argtypes = [ctypes.c_void_p]
+        s.SSL_get1_peer_certificate.restype = ctypes.c_void_p
+
+        c.X509_STORE_CTX_get_error.argtypes = [ctypes.c_void_p]
+        c.X509_STORE_CTX_get_error.restype = ctypes.c_int
+
+        c.X509_STORE_CTX_get_error_depth.argtypes = [ctypes.c_void_p]
+        c.X509_STORE_CTX_get_error_depth.restype = ctypes.c_int
+
+        c.X509_free.argtypes = [ctypes.c_void_p]
+        c.X509_free.restype = None
+
+        c.i2d_X509.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        c.i2d_X509.restype = ctypes.c_int
+
+        c.ERR_clear_error.argtypes = []
+        c.ERR_clear_error.restype = None
+
+        c.ERR_get_error.argtypes = []
+        c.ERR_get_error.restype = ctypes.c_ulong
+
+        c.ERR_error_string_n.argtypes = [ctypes.c_ulong, ctypes.c_char_p, ctypes.c_size_t]
+        c.ERR_error_string_n.restype = None
+
+    def last_error(self) -> str:
+        err = self.libcrypto.ERR_get_error()
+        if not err:
+            return "unknown OpenSSL error"
+        buf = ctypes.create_string_buffer(256)
+        self.libcrypto.ERR_error_string_n(err, buf, len(buf))
+        return buf.value.decode("utf-8", errors="replace")
+
+
+class _OpenSSLServerContext:
+    """TLS 1.2+ server context requesting optional client certificates for mTLS."""
+
+    def __init__(self, cert_file: Path, key_file: Path) -> None:
+        self._ossl = _OpenSSLBindings.get()
+        self._lock = threading.Lock()
+        s = self._ossl.libssl
+        c = self._ossl.libcrypto
+
+        c.ERR_clear_error()
+        method = s.TLS_server_method()
+        ctx = s.SSL_CTX_new(method)
+        if not ctx:
+            raise ssl.SSLError(f"SSL_CTX_new failed: {self._ossl.last_error()}")
+        self._ctx: int | None = ctx
+
+        try:
+            if s.SSL_CTX_ctrl(ctx, _SSL_CTRL_SET_MIN_PROTO_VERSION, _TLS1_2_VERSION, None) != 1:
+                raise ssl.SSLError(f"Failed setting minimum TLS 1.2: {self._ossl.last_error()}")
+            s.SSL_CTX_ctrl(
+                ctx,
+                _SSL_CTRL_MODE,
+                _SSL_MODE_ENABLE_PARTIAL_WRITE | _SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
+                None,
+            )
+            # Disable session resumption and renegotiation so every connection proves
+            # private-key possession freshly.
+            s.SSL_CTX_ctrl(ctx, _SSL_CTRL_SET_SESS_CACHE_MODE, _SSL_SESS_CACHE_OFF, None)
+            s.SSL_CTX_set_options(ctx, _SSL_OP_NO_TICKET | _SSL_OP_NO_RENEGOTIATION)
+
+            if s.SSL_CTX_use_certificate_chain_file(ctx, os.fsencode(cert_file)) != 1:
+                raise ssl.SSLError(f"Failed loading cert chain: {self._ossl.last_error()}")
+            if s.SSL_CTX_use_PrivateKey_file(ctx, os.fsencode(key_file), _SSL_FILETYPE_PEM) != 1:
+                raise ssl.SSLError(f"Failed loading private key: {self._ossl.last_error()}")
+            if s.SSL_CTX_check_private_key(ctx) != 1:
+                raise ssl.SSLError(f"Private key does not match certificate: {self._ossl.last_error()}")
+
+            def _verify_cb(preverify_ok: int, store_ctx: int) -> int:
+                if preverify_ok == 1:
+                    return 1
+                depth = c.X509_STORE_CTX_get_error_depth(store_ctx)
+                err = c.X509_STORE_CTX_get_error(store_ctx)
+                return 1 if (depth == 0 and err in _ALLOWED_CLIENT_CERT_ERRORS) else 0
+
+            # Keep strong reference on self for the lifetime of SSL_CTX and child SSL objects.
+            self._verify_cb = _VERIFY_CB_TYPE(_verify_cb)
+            s.SSL_CTX_set_verify_depth(ctx, 2)
+            # SSL_VERIFY_PEER without SSL_VERIFY_FAIL_IF_NO_PEER_CERT requests a client cert
+            # (verified via TLS CertificateVerify) while still allowing anonymous peers to connect
+            # with explicit confirmation.
+            s.SSL_CTX_set_verify(ctx, _SSL_VERIFY_PEER, self._verify_cb)
+        except Exception:
+            self.close()
+            raise
+
+    def wrap_socket(self, sock: socket.socket) -> "_OpenSSLServerConn":
+        s = self._ossl.libssl
+        c = self._ossl.libcrypto
+        with self._lock:
+            if not self._ctx:
+                raise ssl.SSLError("SSL_CTX is closed")
+            c.ERR_clear_error()
+            # SSL_new increments SSL_CTX's internal refcount while self._lock is held,
+            # making concurrent close() safe without use-after-free.
+            ssl_ptr = s.SSL_new(self._ctx)
+            if not ssl_ptr:
+                raise ssl.SSLError(f"SSL_new failed: {self._ossl.last_error()}")
+        return _OpenSSLServerConn(self, sock, ssl_ptr)
+
+    def close(self) -> None:
+        with self._lock:
+            ctx = self._ctx
+            self._ctx = None
+        if ctx:
+            self._ossl.libssl.SSL_CTX_free(ctx)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class _OpenSSLServerConn:
+    """Non-blocking OpenSSL 3 server connection with deadline-enforced handshake and I/O."""
+
+    def __init__(self, ctx: _OpenSSLServerContext, sock: socket.socket, ssl_ptr: int) -> None:
+        self._ctx = ctx
+        self._ossl = ctx._ossl
+        self._sock = sock
+        self._lock = threading.Lock()
+        self._timeout: float | None = None
+        self._peer_der: bytes | None = None
+        self._peer_fp: str = ""
+        self._closed = False
+        self._ssl: int | None = ssl_ptr
+
+        s = self._ossl.libssl
+        c = self._ossl.libcrypto
+        c.ERR_clear_error()
+        if s.SSL_set_fd(ssl_ptr, sock.fileno()) != 1:
+            self._ssl = None
+            s.SSL_free(ssl_ptr)
+            raise ssl.SSLError(f"SSL_set_fd failed: {self._ossl.last_error()}")
+        self._sock.setblocking(False)
+
+    def settimeout(self, timeout: float | None) -> None:
+        self._timeout = timeout
+
+    def _wait_io(self, err: int, deadline: float | None, label: str) -> None:
+        left = None if deadline is None else (deadline - time.monotonic())
+        if left is not None and left <= 0:
+            raise TimeoutError(f"{label} timed out")
+        fd = self._sock.fileno()
+        if fd < 0:
+            raise OSError("Socket closed")
+        if err == _SSL_ERROR_WANT_READ:
+            events = select.POLLIN
+        elif err == _SSL_ERROR_WANT_WRITE:
+            events = select.POLLOUT
+        else:
+            raise ssl.SSLError(f"{label} failed: {self._ossl.last_error()}")
+        poller = select.poll()
+        poller.register(fd, events)
+        timeout_ms = None if left is None else max(1, int(left * 1000))
+        ready = poller.poll(timeout_ms)
+        if not ready:
+            raise TimeoutError(f"{label} timed out")
+
+    def do_handshake_with_deadline(self, deadline: float) -> None:
+        if self._closed or not self._ssl:
+            raise OSError("TLS connection closed")
+        s = self._ossl.libssl
+        c = self._ossl.libcrypto
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("TLS handshake deadline exceeded")
+            c.ERR_clear_error()
+            ret = s.SSL_accept(self._ssl)
+            if ret == 1:
+                self._extract_peer_cert()
+                return
+            err = s.SSL_get_error(self._ssl, ret)
+            if err in (_SSL_ERROR_WANT_READ, _SSL_ERROR_WANT_WRITE):
+                self._wait_io(err, deadline, "TLS handshake")
+                continue
+            raise ssl.SSLError(f"TLS handshake failed: {self._ossl.last_error()}")
+
+    def _extract_peer_cert(self) -> None:
+        if not self._ssl:
+            return
+        s = self._ossl.libssl
+        c = self._ossl.libcrypto
+        x509 = s.SSL_get1_peer_certificate(self._ssl)
+        if not x509:
+            self._peer_der = None
+            self._peer_fp = ""
+            return
+        try:
+            n = c.i2d_X509(x509, None)
+            if n <= 0:
+                self._peer_der = None
+                self._peer_fp = ""
+                return
+            buf = ctypes.create_string_buffer(n)
+            out_p = ctypes.c_void_p(ctypes.addressof(buf))
+            wrote = c.i2d_X509(x509, ctypes.byref(out_p))
+            if wrote == n:
+                self._peer_der = buf.raw
+                self._peer_fp = hashlib.sha256(self._peer_der).hexdigest().upper()
+            else:
+                self._peer_der = None
+                self._peer_fp = ""
+        finally:
+            c.X509_free(x509)
+
+    def getpeercert_der(self) -> bytes | None:
+        return self._peer_der
+
+    def get_peer_cert_fingerprint(self) -> str:
+        return self._peer_fp
+
+    def recv_into(self, b: Any) -> int:
+        if self._closed or not self._ssl:
+            return 0
+        mv = memoryview(b).cast("B")
+        nbytes = min(len(mv), _SSL_MAX_IO_CHUNK)
+        if nbytes == 0:
+            return 0
+        cbuf = (ctypes.c_char * nbytes).from_buffer(mv)
+        deadline = None if self._timeout is None else (time.monotonic() + self._timeout)
+        s = self._ossl.libssl
+        c = self._ossl.libcrypto
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("TLS read timed out")
+            c.ERR_clear_error()
+            ret = s.SSL_read(self._ssl, cbuf, nbytes)
+            if ret > 0:
+                return int(ret)
+            err = s.SSL_get_error(self._ssl, ret)
+            if err == _SSL_ERROR_ZERO_RETURN:
+                return 0
+            if err in (_SSL_ERROR_WANT_READ, _SSL_ERROR_WANT_WRITE):
+                self._wait_io(err, deadline, "TLS read")
+                continue
+            if err == _SSL_ERROR_SYSCALL and ret == 0:
+                return 0
+            raise OSError(f"TLS read failed: {self._ossl.last_error()}")
+
+    def sendall(self, data: Any) -> None:
+        if self._closed or not self._ssl:
+            raise OSError("TLS connection closed")
+        raw = bytes(memoryview(data).cast("B"))
+        total = len(raw)
+        if total == 0:
+            return
+        buf = ctypes.create_string_buffer(raw, total)
+        base_addr = ctypes.addressof(buf)
+        deadline = None if self._timeout is None else (time.monotonic() + self._timeout)
+        s = self._ossl.libssl
+        c = self._ossl.libcrypto
+        sent = 0
+        while sent < total:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("TLS write timed out")
+            c.ERR_clear_error()
+            chunk_len = min(total - sent, _SSL_MAX_IO_CHUNK)
+            ret = s.SSL_write(self._ssl, ctypes.c_void_p(base_addr + sent), chunk_len)
+            if ret > 0:
+                sent += int(ret)
+                continue
+            err = s.SSL_get_error(self._ssl, ret)
+            if err in (_SSL_ERROR_WANT_READ, _SSL_ERROR_WANT_WRITE):
+                self._wait_io(err, deadline, "TLS write")
+                continue
+            raise OSError(f"TLS write failed: {self._ossl.last_error()}")
+
+    def shutdown(self, how: int = socket.SHUT_RDWR) -> None:
+        with self._lock:
+            ssl_ptr = self._ssl if not self._closed else None
+            if ssl_ptr:
                 try:
-                    s.close()
-                except OSError:
+                    self._ossl.libssl.SSL_shutdown(ssl_ptr)
+                except Exception:
                     pass
+        try:
+            self._sock.shutdown(how)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            ssl_ptr = self._ssl
+            self._ssl = None
+        if ssl_ptr:
+            try:
+                self._ossl.libssl.SSL_shutdown(ssl_ptr)
+            except Exception:
+                pass
+            self._ossl.libssl.SSL_free(ssl_ptr)
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
-def verify_peer_certificate(ip: str, port: int, expected_fp: str, timeout: float = 2.5) -> bool:
-    """Verify via TLS handshake that (ip, port) proves possession of the private key for expected_fp."""
-    fp = str(expected_fp or "").strip().upper()
-    if not _FP_HEX_RE.fullmatch(fp):
-        return False
-    actual = fetch_peer_cert_fingerprint(ip, port, timeout=timeout)
-    return bool(actual) and secrets.compare_digest(actual, fp)
+class _OpenSSLWriter(io.RawIOBase):
+    """Writable raw stream backed by _OpenSSLServerConn for BaseHTTPRequestHandler.wfile."""
+
+    def __init__(self, conn: _OpenSSLServerConn) -> None:
+        self._conn = conn
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, b: Any) -> int:
+        mv = memoryview(b).cast("B")
+        self._conn.sendall(mv)
+        return len(mv)
 
 
 def get_lan_ip() -> str:
@@ -271,57 +681,153 @@ def format_size(num_bytes: int) -> str:
     return f"{int(num_bytes)} B"
 
 
+_BIDI_AND_CTRL_RE = re.compile(r"[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+_CHUNK_SIZE_RE = re.compile(rb"^[0-9A-Fa-f]{1,16}$")
+
+
+def sanitize_display_text(value: Any, max_len: int = 80, fallback: str = "") -> str:
+    clean = _BIDI_AND_CTRL_RE.sub("", str(value or "")).strip()
+    if len(clean) > max_len:
+        clean = clean[: max_len - 1].rstrip() + "…"
+    return clean or fallback
+
+
+def _spawn_reaped(cmd: list[str]) -> None:
+    """Spawn a detached helper process and reap it in a lightweight waiter thread."""
+    def _run() -> None:
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc.wait()
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def sanitize_filename(name: str) -> str:
-    # Strip any path components and control chars
+    # Strip path components, control/BiDi chars, leading dots, and clamp to <= 240 UTF-8 bytes
     raw = str(name or "file").replace("\\", "/")
     base = raw.split("/")[-1].strip()
-    base = re.sub(r"[\x00-\x1f\x7f]", "", base)
+    base = _BIDI_AND_CTRL_RE.sub("", base).lstrip(".").strip()
     if not base or base in (".", ".."):
         base = f"localsend-{int(time.time())}"
-    return base[:240]
+    encoded = base.encode("utf-8")
+    if len(encoded) > 240:
+        base = encoded[:240].decode("utf-8", errors="ignore").rstrip(". ")
+        if not base:
+            base = f"localsend-{int(time.time())}"
+    return base
 
 
-def unique_dest_path(save_dir: Path, filename: str) -> Path:
-    save_dir.mkdir(parents=True, exist_ok=True)
+def _candidate_dest_paths(save_dir: Path, filename: str):
     clean = sanitize_filename(filename)
-    candidate = save_dir / clean
-    if not candidate.exists():
-        return candidate
-    stem = candidate.stem
-    suffix = candidate.suffix
-    # Handle compound extensions like .tar.gz
+    first = save_dir / clean
+    yield first
+    stem = first.stem
+    suffix = first.suffix
     if clean.endswith(".tar.gz"):
         stem = clean[:-7]
         suffix = ".tar.gz"
     for i in range(1, 10000):
-        c = save_dir / f"{stem} ({i}){suffix}"
-        if not c.exists():
-            return c
-    return save_dir / f"{stem}-{secrets.token_hex(4)}{suffix}"
+        yield save_dir / f"{stem} ({i}){suffix}"
+    for _ in range(32):
+        yield save_dir / f"{stem}-{secrets.token_hex(4)}{suffix}"
+
+
+def commit_temp_file_unique(tmp_path: Path, save_dir: Path, filename: str) -> Path:
+    """Atomically publish tmp_path to a new non-existent destination without overwriting files or symlinks."""
+    save_dir.mkdir(parents=True, exist_ok=True)
+    for candidate in _candidate_dest_paths(save_dir, filename):
+        if candidate.exists() or candidate.is_symlink():
+            continue
+        try:
+            os.link(tmp_path, candidate)
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return candidate
+        except FileExistsError:
+            continue
+    raise IOError("Could not allocate unique destination filename")
 
 
 def copy_to_clipboard(text: str) -> bool:
     try:
-        proc = subprocess.Popen(
-            ["wl-copy"],
-            stdin=subprocess.PIPE,
+        raw = str(text or "").encode("utf-8")[:MAX_CLIPBOARD_BYTES]
+        res = subprocess.run(
+            ["wl-copy", "--type", "text/plain;charset=utf-8"],
+            input=raw,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
         )
-        assert proc.stdin is not None
-        proc.stdin.write(text.encode("utf-8"))
-        proc.stdin.close()
-        return True
+        return res.returncode == 0
     except Exception:
         return False
 
 
 def make_client_ssl_context(cert_file: Path, key_file: Path) -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
     return ctx
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that verifies the server's SHA-256 DER fingerprint before sending data."""
+
+    def __init__(
+        self,
+        *args: Any,
+        expected_fingerprint: str = "",
+        require_pin: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        self._expected_fp = str(expected_fingerprint or "").strip().upper()
+        self._require_pin = bool(require_pin)
+        super().__init__(*args, **kwargs)
+
+    def connect(self) -> None:
+        super().connect()
+        must_verify = self._require_pin or bool(self._expected_fp)
+        if must_verify:
+            if not _FP_HEX_RE.fullmatch(self._expected_fp):
+                self.close()
+                raise ssl.SSLError("Missing or invalid peer certificate fingerprint")
+            der = self.sock.getpeercert(binary_form=True) if isinstance(self.sock, ssl.SSLSocket) else None
+            actual = hashlib.sha256(der).hexdigest().upper() if der else ""
+            if not actual or not secrets.compare_digest(actual, self._expected_fp):
+                self.close()
+                raise ssl.SSLError("Peer certificate fingerprint mismatch")
+
+
+def _read_bounded_response(resp: http.client.HTTPResponse, max_bytes: int, deadline: float) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("HTTP response deadline exceeded")
+        raw_sock = getattr(resp, "fp", None)
+        sock_obj = getattr(raw_sock, "raw", None)
+        inner_sock = getattr(sock_obj, "_sock", None)
+        if inner_sock is not None:
+            try:
+                inner_sock.settimeout(left)
+            except Exception:
+                pass
+        buf = resp.read(min(16384, (max_bytes - total) + 1))
+        if not buf:
+            break
+        total += len(buf)
+        if total > max_bytes:
+            raise ValueError("HTTP response exceeded size limit")
+        chunks.append(buf)
+    return b"".join(chunks)
 
 
 def http_json_request(
@@ -334,22 +840,30 @@ def http_json_request(
     cert_file: Path,
     key_file: Path,
     timeout: float = 10.0,
+    expected_fingerprint: str = "",
+    require_pin: bool = False,
 ) -> tuple[int, dict[str, Any] | None]:
-    conn: http.client.HTTPConnection
-    if protocol == "https":
-        ctx = make_client_ssl_context(cert_file, key_file)
-        conn = http.client.HTTPSConnection(ip, port, timeout=timeout, context=ctx)
-    else:
-        conn = http.client.HTTPConnection(ip, port, timeout=timeout)
+    if str(protocol or "https").lower() != "https":
+        raise ssl.SSLError("Plaintext HTTP is not allowed for LocalSend transfers")
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    ctx = make_client_ssl_context(cert_file, key_file)
+    conn = _PinnedHTTPSConnection(
+        ip,
+        port,
+        timeout=timeout,
+        context=ctx,
+        expected_fingerprint=expected_fingerprint,
+        require_pin=require_pin,
+    )
     try:
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "Connection": "close"}
         payload = None
         if body is not None:
             payload = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=utf-8"
         conn.request(method, path, body=payload, headers=headers)
         resp = conn.getresponse()
-        raw = resp.read()
+        raw = _read_bounded_response(resp, MAX_JSON_RESP_BYTES, deadline)
         data = None
         if raw:
             try:
@@ -366,19 +880,19 @@ def http_json_request(
 
 def show_received_notification(sender_alias: str, saved_paths: list[Path], text_preview: str | None = None) -> None:
     """Show a desktop notification with Open / Open Folder actions in a background thread."""
+    safe_sender = sanitize_display_text(sender_alias, 60, "Device")
+
     def _worker() -> None:
         try:
             if text_preview is not None and not saved_paths:
-                snippet = text_preview.strip().replace("\n", " ")
-                if len(snippet) > 120:
-                    snippet = snippet[:117] + "…"
+                snippet = sanitize_display_text(text_preview.replace("\n", " "), 120)
                 subprocess.run(
                     [
                         "notify-send",
                         "-a", "LocalSend",
                         "-i", NOTIFY_ICON,
                         "--",
-                        f"Text from {sender_alias}",
+                        html.escape(f"Text from {safe_sender}"),
                         html.escape(f"Copied to clipboard: {snippet}"),
                     ],
                     stdout=subprocess.DEVNULL,
@@ -390,7 +904,8 @@ def show_received_notification(sender_alias: str, saved_paths: list[Path], text_
             if len(saved_paths) == 1:
                 p = saved_paths[0]
                 size_str = format_size(p.stat().st_size) if p.exists() else ""
-                body = f"{p.name} ({size_str})" if size_str else p.name
+                safe_name = sanitize_display_text(p.name, 100, "file")
+                body = f"{safe_name} ({size_str})" if size_str else safe_name
                 res = subprocess.run(
                     [
                         "notify-send",
@@ -400,7 +915,7 @@ def show_received_notification(sender_alias: str, saved_paths: list[Path], text_
                         "--action=open=Open",
                         "--action=folder=Show Folder",
                         "--",
-                        f"Received from {sender_alias}",
+                        html.escape(f"Received from {safe_sender}"),
                         html.escape(body),
                     ],
                     capture_output=True,
@@ -409,9 +924,9 @@ def show_received_notification(sender_alias: str, saved_paths: list[Path], text_
                 )
                 action = (res.stdout or "").strip()
                 if action == "open":
-                    subprocess.Popen(["xdg-open", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    _spawn_reaped(["xdg-open", str(p)])
                 elif action == "folder":
-                    subprocess.Popen(["xdg-open", str(p.parent)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    _spawn_reaped(["xdg-open", str(p.parent)])
             elif saved_paths:
                 total = sum(p.stat().st_size for p in saved_paths if p.exists())
                 body = f"{len(saved_paths)} files ({format_size(total)}) saved to {saved_paths[0].parent.name}"
@@ -423,7 +938,7 @@ def show_received_notification(sender_alias: str, saved_paths: list[Path], text_
                         "--wait",
                         "--action=folder=Open Folder",
                         "--",
-                        f"Received from {sender_alias}",
+                        html.escape(f"Received from {safe_sender}"),
                         html.escape(body),
                     ],
                     capture_output=True,
@@ -431,11 +946,7 @@ def show_received_notification(sender_alias: str, saved_paths: list[Path], text_
                     timeout=30,
                 )
                 if (res.stdout or "").strip() == "folder":
-                    subprocess.Popen(
-                        ["xdg-open", str(saved_paths[0].parent)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
+                    _spawn_reaped(["xdg-open", str(saved_paths[0].parent)])
         except Exception:
             pass
 
@@ -443,14 +954,12 @@ def show_received_notification(sender_alias: str, saved_paths: list[Path], text_
 
 
 def send_simple_notification(title: str, body: str, urgency: str = "normal") -> None:
-    try:
-        subprocess.Popen(
-            ["notify-send", "-a", "LocalSend", "-i", NOTIFY_ICON, "-u", urgency, "--", title, html.escape(body)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        pass
+    safe_title = sanitize_display_text(title, 100, "LocalSend")
+    safe_body = sanitize_display_text(body, 240)
+    _spawn_reaped([
+        "notify-send", "-a", "LocalSend", "-i", NOTIFY_ICON, "-u", urgency,
+        "--", html.escape(safe_title), html.escape(safe_body),
+    ])
 
 
 def make_progress_bar(percent: int, width: int = 20) -> str:
@@ -470,6 +979,10 @@ def dbus_notify(
     urgency: int = 1,
 ) -> int:
     """Call org.freedesktop.Notifications.Notify via gdbus and return the notification id."""
+    safe_summary = html.escape(sanitize_display_text(summary, 120, "LocalSend"))
+    safe_body = html.escape(
+        "\n".join(sanitize_display_text(line, 240) for line in str(body or "").splitlines()[:4])
+    )
     act_list = actions or []
     act_gv = "[" + ", ".join(json.dumps(str(a)) for a in act_list) + "]"
     hints_parts: list[str] = [
@@ -493,11 +1006,11 @@ def dbus_notify(
                 "--object-path", "/org/freedesktop/Notifications",
                 "--method", "org.freedesktop.Notifications.Notify",
                 "--",
-                "LocalSend",
+                json.dumps("LocalSend"),
                 str(int(replaces_id)),
-                "",
-                summary,
-                html.escape(body),
+                json.dumps(""),
+                json.dumps(safe_summary, ensure_ascii=False),
+                json.dumps(safe_body, ensure_ascii=False),
                 act_gv,
                 hints_gv,
                 str(int(timeout_ms)),
@@ -783,7 +1296,10 @@ class LocalSendDaemon:
         self.history: list[dict[str, Any]] = load_history()
         self.peers: dict[str, dict[str, Any]] = {}
         self.sessions: dict[str, dict[str, Any]] = {}
-        self.pending_prompts: dict[str, subprocess.Popen[str]] = {}
+        self.pending_prompts: dict[str, subprocess.Popen[str] | None] = {}
+        self._announce_sem = threading.BoundedSemaphore(4)
+        self._announce_cooldown: dict[str, float] = {}
+        self._last_peer_state_write: float = 0.0
         self.notify_watcher = NotificationDismissWatcher()
         self.stop_event = threading.Event()
         self.error: str = ""
@@ -810,17 +1326,18 @@ class LocalSendDaemon:
 
     def is_remembered(self, fingerprint: str) -> bool:
         fp = (fingerprint or "").strip().upper()
-        if not fp:
+        if not _FP_HEX_RE.fullmatch(fp):
             return False
         with self.lock:
             for item in self.cfg.get("remembered", []):
-                if str(item.get("fingerprint", "")).strip().upper() == fp:
+                stored = str(item.get("fingerprint", "")).strip().upper()
+                if _FP_HEX_RE.fullmatch(stored) and secrets.compare_digest(stored, fp):
                     return True
         return False
 
     def remember_device(self, fingerprint: str, alias: str, device_model: str = "", device_type: str = "mobile") -> None:
         fp = (fingerprint or "").strip().upper()
-        if not fp:
+        if not _FP_HEX_RE.fullmatch(fp):
             return
         with self.lock:
             remembered = [
@@ -838,40 +1355,85 @@ class LocalSendDaemon:
             save_config(self.cfg)
         self.write_state()
 
-    def record_peer(self, info: dict[str, Any], ip: str) -> None:
+    def record_peer(self, info: dict[str, Any], ip: str, verified: bool = False) -> None:
         fp = str(info.get("fingerprint") or "").strip().upper()
-        if not fp or fp == self.fingerprint:
+        if not fp or fp == self.fingerprint or not _FP_HEX_RE.fullmatch(fp):
             return
         now = time.time()
+        try:
+            raw_port = int(info.get("port") or DEFAULT_PORT)
+        except (TypeError, ValueError):
+            raw_port = DEFAULT_PORT
+        if not (1024 <= raw_port <= 65535):
+            raw_port = DEFAULT_PORT
+
+        clean_alias = sanitize_display_text(info.get("alias"), 60)
+        clean_model = sanitize_display_text(info.get("deviceModel"), 60)
+        clean_type = sanitize_display_text(info.get("deviceType"), 24)
+        clean_ver = sanitize_display_text(info.get("version"), 16)
+
+        should_flush = True
         with self.lock:
-            existing = self.peers.get(fp, {})
-            self.peers[fp] = {
-                "fingerprint": fp,
-                "shortFingerprint": fp[:8],
-                "alias": str(info.get("alias") or existing.get("alias") or ip),
-                "deviceModel": str(info.get("deviceModel") or existing.get("deviceModel") or ""),
-                "deviceType": str(info.get("deviceType") or existing.get("deviceType") or "desktop"),
-                "ip": ip,
-                "port": int(info.get("port") or existing.get("port") or DEFAULT_PORT),
-                "protocol": str(info.get("protocol") or existing.get("protocol") or "https"),
-                "version": str(info.get("version") or existing.get("version") or PROTOCOL_VERSION),
-                "lastSeen": int(now),
-            }
-            # Refresh alias in remembered list if this trusted device renamed itself
-            changed = False
-            for rem in self.cfg.get("remembered", []):
-                if str(rem.get("fingerprint", "")).strip().upper() == fp:
-                    new_alias = self.peers[fp]["alias"]
-                    new_model = self.peers[fp]["deviceModel"]
-                    if new_alias and rem.get("alias") != new_alias:
-                        rem["alias"] = new_alias
-                        changed = True
-                    if new_model and not rem.get("deviceModel"):
-                        rem["deviceModel"] = new_model
-                        changed = True
-            if changed:
-                save_config(self.cfg)
-        self.write_state()
+            existing = self.peers.get(fp)
+            if existing and existing.get("verified") and not verified:
+                # Never allow unauthenticated UDP /register packets to hijack a verified peer's
+                # IP, port, protocol, or display name.
+                existing["lastSeen"] = int(now)
+                should_flush = (now - self._last_peer_state_write) >= PEER_STATE_DEBOUNCE_SECONDS
+            else:
+                if existing is None and len(self.peers) >= MAX_PEERS:
+                    unverified_fps = [
+                        (p.get("lastSeen", 0), k)
+                        for k, p in self.peers.items()
+                        if not p.get("verified")
+                    ]
+                    if unverified_fps:
+                        unverified_fps.sort()
+                        del self.peers[unverified_fps[0][1]]
+                    elif verified:
+                        oldest = min(self.peers.items(), key=lambda kv: kv[1].get("lastSeen", 0))[0]
+                        del self.peers[oldest]
+                    else:
+                        return
+
+                prev = existing or {}
+                # Never downgrade a peer from HTTPS to plaintext HTTP; LocalSend v2.1+ uses HTTPS.
+                self.peers[fp] = {
+                    "fingerprint": fp,
+                    "shortFingerprint": fp[:8],
+                    "alias": clean_alias or prev.get("alias") or ip,
+                    "deviceModel": clean_model or prev.get("deviceModel") or "",
+                    "deviceType": clean_type or prev.get("deviceType") or "desktop",
+                    "ip": ip,
+                    "port": raw_port if info.get("port") else int(prev.get("port") or DEFAULT_PORT),
+                    "protocol": "https",
+                    "version": clean_ver or prev.get("version") or PROTOCOL_VERSION,
+                    "verified": bool(verified or prev.get("verified", False)),
+                    "lastSeen": int(now),
+                }
+                if not verified and existing is not None:
+                    should_flush = (now - self._last_peer_state_write) >= PEER_STATE_DEBOUNCE_SECONDS
+
+            # Refresh alias in remembered list only after inbound mTLS certificate verification
+            if verified:
+                changed = False
+                for rem in self.cfg.get("remembered", []):
+                    stored = str(rem.get("fingerprint", "")).strip().upper()
+                    if _FP_HEX_RE.fullmatch(stored) and secrets.compare_digest(stored, fp):
+                        new_alias = self.peers[fp]["alias"]
+                        new_model = self.peers[fp]["deviceModel"]
+                        if new_alias and rem.get("alias") != new_alias:
+                            rem["alias"] = new_alias
+                            changed = True
+                        if new_model and not rem.get("deviceModel"):
+                            rem["deviceModel"] = new_model
+                            changed = True
+                if changed:
+                    save_config(self.cfg)
+            if should_flush:
+                self._last_peer_state_write = now
+        if should_flush:
+            self.write_state()
 
     def prune_peers(self) -> None:
         cutoff = time.time() - PEER_TTL_SECONDS
@@ -985,28 +1547,62 @@ class LocalSendDaemon:
         threading.Thread(target=_burst, daemon=True).start()
 
     def reply_to_peer_announce(self, peer_info: dict[str, Any], peer_ip: str) -> None:
-        def _reply() -> None:
+        try:
+            addr = ipaddress.ip_address(peer_ip)
+            if addr.is_loopback or addr.is_unspecified or addr.is_multicast:
+                return
+        except ValueError:
+            return
+        try:
             peer_port = int(peer_info.get("port") or DEFAULT_PORT)
-            peer_proto = str(peer_info.get("protocol") or "https")
+        except (TypeError, ValueError):
+            return
+        if not (1024 <= peer_port <= 65535):
+            return
+        peer_fp = str(peer_info.get("fingerprint") or "").strip().upper()
+        if not _FP_HEX_RE.fullmatch(peer_fp):
+            return
+
+        now = time.monotonic()
+        with self.lock:
+            last = self._announce_cooldown.get(peer_ip, 0.0)
+            if now - last < ANNOUNCE_REPLY_COOLDOWN:
+                return
+            if len(self._announce_cooldown) > 256:
+                cutoff = now - ANNOUNCE_REPLY_COOLDOWN
+                self._announce_cooldown = {k: v for k, v in self._announce_cooldown.items() if v >= cutoff}
+            self._announce_cooldown[peer_ip] = now
+
+        if not self._announce_sem.acquire(blocking=False):
+            return
+
+        def _reply() -> None:
             try:
                 status, resp = http_json_request(
                     peer_ip,
                     peer_port,
-                    peer_proto,
+                    "https",
                     "POST",
                     "/api/localsend/v2/register",
                     self.device_info(include_port=True),
                     self.cert_file,
                     self.key_file,
                     timeout=3.0,
+                    expected_fingerprint=peer_fp,
+                    require_pin=True,
                 )
                 if status == 200 and isinstance(resp, dict):
                     merged = dict(peer_info)
                     merged.update(resp)
-                    self.record_peer(merged, peer_ip)
+                    merged["fingerprint"] = peer_fp
+                    merged["port"] = peer_port
+                    merged["protocol"] = "https"
+                    self.record_peer(merged, peer_ip, verified=True)
                     return
             except Exception:
                 pass
+            finally:
+                self._announce_sem.release()
             # Fallback to UDP multicast non-announce response
             self.send_multicast_announce(announce=False)
 
@@ -1136,13 +1732,19 @@ class LocalSendDaemon:
         except OSError:
             pass
 
-    def ask_user_consent(self, sender_info: dict[str, Any], files: dict[str, Any], prompt_key: str) -> str:
+    def ask_user_consent(
+        self,
+        sender_info: dict[str, Any],
+        files: dict[str, Any],
+        prompt_key: str,
+        can_remember: bool = False,
+    ) -> str:
         """
-        Display a native Omarchy notification with Accept / Always Accept / Reject.
+        Display a native Omarchy notification with Accept / (Always Accept) / Reject.
         Returns "accept", "always", or "reject".
         """
-        alias = str(sender_info.get("alias") or "Unknown Device")
-        model = str(sender_info.get("deviceModel") or "")
+        alias = sanitize_display_text(sender_info.get("alias"), 60, "Unknown Device")
+        model = sanitize_display_text(sender_info.get("deviceModel"), 40)
         sender_label = f"{alias} ({model})" if model and model.lower() not in alias.lower() else alias
 
         file_list = list(files.values())
@@ -1150,14 +1752,13 @@ class LocalSendDaemon:
         if len(file_list) == 1:
             f0 = file_list[0]
             if f0.get("fileType") == "text/plain" and f0.get("preview"):
-                snippet = str(f0["preview"]).strip().replace("\n", " ")
-                if len(snippet) > 90:
-                    snippet = snippet[:87] + "…"
+                snippet = sanitize_display_text(str(f0["preview"]).replace("\n", " "), 90)
                 body = f"Text: {snippet}"
             else:
-                body = f"{f0.get('fileName', 'file')} ({format_size(int(f0.get('size') or 0))})"
+                safe_name = sanitize_filename(str(f0.get("fileName") or "file"))
+                body = f"{safe_name} ({format_size(int(f0.get('size') or 0))})"
         else:
-            first_name = file_list[0].get("fileName", "file") if file_list else "files"
+            first_name = sanitize_filename(str(file_list[0].get("fileName") or "file")) if file_list else "files"
             body = f"{len(file_list)} files ({format_size(total_size)}) — {first_name}, …"
 
         cmd = [
@@ -1167,12 +1768,15 @@ class LocalSendDaemon:
             "-u", "critical",
             "--wait",
             "--action=accept=Accept",
-            "--action=always=Always Accept",
+        ]
+        if can_remember:
+            cmd.append("--action=always=Always Accept")
+        cmd.extend([
             "--action=reject=Reject",
             "--",
-            f"LocalSend from {sender_label}",
+            html.escape(f"LocalSend from {sender_label}"),
             html.escape(body),
-        ]
+        ])
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             with self.lock:
@@ -1183,9 +1787,6 @@ class LocalSendDaemon:
                 proc.kill()
                 proc.communicate()
                 return "reject"
-            finally:
-                with self.lock:
-                    self.pending_prompts.pop(prompt_key, None)
 
             choice = (stdout or "").strip()
             if choice in ("accept", "always"):
@@ -1213,12 +1814,13 @@ class LocalSendDaemon:
         signal.signal(signal.SIGTERM, _handle_signal)
         signal.signal(signal.SIGINT, _handle_signal)
 
+        ssl_ctx: _OpenSSLServerContext | None = None
         try:
-            ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ssl_ctx.load_cert_chain(certfile=str(self.cert_file), keyfile=str(self.key_file))
-            ssl_ctx.verify_mode = ssl.CERT_NONE
+            ssl_ctx = _OpenSSLServerContext(self.cert_file, self.key_file)
             self.httpd = ThreadingHTTPSServer(("0.0.0.0", port), LocalSendRequestHandler, self, ssl_ctx)
-        except OSError as exc:
+        except Exception as exc:
+            if ssl_ctx is not None:
+                ssl_ctx.close()
             self.error = f"Cannot bind TCP port {port}: {exc}"
             self.write_state()
             print(self.error, file=sys.stderr)
@@ -1240,12 +1842,15 @@ class LocalSendDaemon:
             self.notify_watcher.stop()
             with self.lock:
                 for p in list(self.pending_prompts.values()):
-                    try:
-                        p.terminate()
-                    except Exception:
-                        pass
+                    if p is not None:
+                        try:
+                            p.terminate()
+                        except Exception:
+                            pass
             if self.httpd:
                 self.httpd.server_close()
+            if ssl_ctx is not None:
+                ssl_ctx.close()
             self.write_state()
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -1273,33 +1878,10 @@ class _PayloadTooLargeError(Exception):
     pass
 
 
-def _do_tls_handshake_with_deadline(conn: ssl.SSLSocket, deadline: float) -> None:
-    """Drive TLS handshake with a strict total elapsed-time deadline."""
-    conn.setblocking(False)
-    try:
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise TimeoutError("TLS handshake deadline exceeded")
-            try:
-                conn.do_handshake()
-                return
-            except ssl.SSLWantReadError:
-                r, _, _ = select.select([conn], [], [], left)
-                if not r:
-                    raise TimeoutError("TLS handshake deadline exceeded")
-            except ssl.SSLWantWriteError:
-                _, w, _ = select.select([], [conn], [], left)
-                if not w:
-                    raise TimeoutError("TLS handshake deadline exceeded")
-    finally:
-        conn.setblocking(True)
-
-
 class _DeadlineRawStream(io.RawIOBase):
-    """Raw socket reader enforcing an absolute monotonic deadline on every recv()."""
+    """Raw connection reader enforcing an absolute monotonic deadline on every recv()."""
 
-    def __init__(self, sock: socket.socket, deadline: float, io_timeout: float) -> None:
+    def __init__(self, sock: Any, deadline: float, io_timeout: float) -> None:
         self._sock = sock
         self._deadline = deadline
         self._io_timeout = io_timeout
@@ -1334,12 +1916,19 @@ class ThreadingHTTPSServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         server_address: tuple[str, int],
         handler_cls: type,
         daemon: LocalSendDaemon,
-        ssl_ctx: ssl.SSLContext,
+        ssl_ctx: _OpenSSLServerContext,
     ) -> None:
         self.localsend = daemon
         self.ssl_ctx = ssl_ctx
         self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_HANDLERS)
         super().__init__(server_address, handler_cls)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Quiet expected client disconnects, TLS verification failures, and timeouts.
+        exc_type = sys.exc_info()[0]
+        if exc_type is not None and issubclass(exc_type, (OSError, TimeoutError, ssl.SSLError)):
+            return
+        super().handle_error(request, client_address)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         # Cap concurrent worker threads so stalled peers cannot exhaust listener resources.
@@ -1354,12 +1943,12 @@ class ThreadingHTTPSServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self.shutdown_request(request)
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
-        conn = request
+        conn: Any = request
         try:
-            # Perform TLS handshake inside the worker thread with a strict total elapsed
-            # deadline so slow or malicious peers never block the main accept() loop.
-            conn = self.ssl_ctx.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
-            _do_tls_handshake_with_deadline(conn, time.monotonic() + TLS_HANDSHAKE_TIMEOUT)
+            # Perform inbound mTLS handshake inside the worker thread with a strict total
+            # elapsed deadline so slow or malicious peers never block the main accept() loop.
+            conn = self.ssl_ctx.wrap_socket(request)
+            conn.do_handshake_with_deadline(time.monotonic() + TLS_HANDSHAKE_TIMEOUT)
             conn.settimeout(REQUEST_IO_TIMEOUT)
             self.finish_request(conn, client_address)
         except Exception:
@@ -1382,10 +1971,7 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
             min(REQUEST_IO_TIMEOUT, HEADER_DEADLINE),
         )
         self.rfile = io.BufferedReader(self._raw_rfile, buffer_size=65536)
-        if self.wbufsize == 0:
-            self.wfile = socketserver._SocketWriter(self.connection)
-        else:
-            self.wfile = self.connection.makefile("wb", self.wbufsize)
+        self.wfile = _OpenSSLWriter(self.connection)
         self.close_connection = True
 
     def handle_one_request(self) -> None:
@@ -1479,7 +2065,17 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
         if path in ("/api/localsend/v2/register", "/api/localsend/v1/register"):
             body = self.read_json_body()
             if body:
-                self.daemon.record_peer(body, self.client_address[0])
+                reg_cert_fp = (
+                    self.connection.get_peer_cert_fingerprint()
+                    if isinstance(self.connection, _OpenSSLServerConn)
+                    else ""
+                )
+                if reg_cert_fp:
+                    verified_body = dict(body)
+                    verified_body["fingerprint"] = reg_cert_fp
+                    self.daemon.record_peer(verified_body, self.client_address[0], verified=True)
+                else:
+                    self.daemon.record_peer(body, self.client_address[0], verified=False)
             self.send_json(200, self.daemon.device_info(include_port=False))
             return
 
@@ -1512,7 +2108,7 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(413, {"message": "Too many files in transfer"})
             return
 
-        # Prune expired sessions and enforce concurrent session / consent prompt caps.
+        # Prune expired sessions and enforce concurrent session cap.
         now_ts = time.time()
         with self.daemon.lock:
             expired = [
@@ -1524,7 +2120,6 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
             if len(self.daemon.sessions) >= MAX_ACTIVE_SESSIONS:
                 self.send_json(429, {"message": "Too many active transfers"})
                 return
-            pending_count = len(self.daemon.pending_prompts)
 
         # Validate declared file sizes before prompting the user so accepted byte limits are exact.
         total_declared = 0
@@ -1546,51 +2141,53 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
 
         client_ip = self.client_address[0]
-        self.daemon.record_peer(sender_info, client_ip)
+        # Authenticate the sender strictly from the inbound mTLS client certificate
+        # verified on this connection — never from the self-reported JSON fingerprint.
+        peer_cert_fp = (
+            self.connection.get_peer_cert_fingerprint()
+            if isinstance(self.connection, _OpenSSLServerConn)
+            else ""
+        )
+        sender_alias = sanitize_display_text(sender_info.get("alias"), 60, client_ip)
+        sender_model = sanitize_display_text(sender_info.get("deviceModel"), 60)
+        sender_type = sanitize_display_text(sender_info.get("deviceType"), 24, "mobile")
 
-        sender_fp = str(sender_info.get("fingerprint") or "").strip().upper()
-        sender_alias = str(sender_info.get("alias") or client_ip)
-        sender_model = str(sender_info.get("deviceModel") or "")
-        sender_type = str(sender_info.get("deviceType") or "mobile")
+        if peer_cert_fp:
+            verified_info = dict(sender_info)
+            verified_info["fingerprint"] = peer_cert_fp
+            self.daemon.record_peer(verified_info, client_ip, verified=True)
+        else:
+            self.daemon.record_peer(sender_info, client_ip, verified=False)
 
         with self.daemon.lock:
             auto_all = bool(self.daemon.cfg.get("autoAcceptAll", False))
-            known_peer = self.daemon.peers.get(sender_fp)
-        try:
-            peer_port = int(sender_info.get("port") or (known_peer.get("port") if known_peer else DEFAULT_PORT) or DEFAULT_PORT)
-        except (TypeError, ValueError):
-            peer_port = DEFAULT_PORT
 
-        # Never bypass confirmation from an unauthenticated JSON fingerprint alone:
-        # require cryptographic TLS proof (either incoming client cert or verified TLS
-        # handshake back to the peer's LocalSend HTTPS server) matching the remembered cert.
-        trusted = False
-        if self.daemon.is_remembered(sender_fp) and _FP_HEX_RE.fullmatch(sender_fp):
-            peer_der = None
-            try:
-                if isinstance(self.connection, ssl.SSLSocket):
-                    peer_der = self.connection.getpeercert(binary_form=True)
-            except Exception:
-                peer_der = None
-            if peer_der:
-                conn_fp = hashlib.sha256(peer_der).hexdigest().upper()
-                trusted = secrets.compare_digest(conn_fp, sender_fp)
-            if not trusted:
-                trusted = verify_peer_certificate(client_ip, peer_port, sender_fp)
+        trusted = bool(peer_cert_fp) and self.daemon.is_remembered(peer_cert_fp)
 
         if not (trusted or auto_all):
-            if pending_count >= MAX_PENDING_PROMPTS:
-                self.send_json(429, {"message": "Too many pending transfer prompts"})
-                return
-            prompt_key = f"{client_ip}:{secrets.token_hex(4)}"
-            choice = self.daemon.ask_user_consent(sender_info, files, prompt_key)
+            prompt_key = f"{client_ip}:{secrets.token_hex(6)}"
+            # Atomically reserve a pending prompt slot under lock so concurrent requests
+            # cannot bypass MAX_PENDING_PROMPTS.
+            with self.daemon.lock:
+                if len(self.daemon.pending_prompts) >= MAX_PENDING_PROMPTS:
+                    self.send_json(429, {"message": "Too many pending transfer prompts"})
+                    return
+                self.daemon.pending_prompts[prompt_key] = None
+            try:
+                choice = self.daemon.ask_user_consent(
+                    sender_info,
+                    files,
+                    prompt_key,
+                    can_remember=bool(peer_cert_fp),
+                )
+            finally:
+                with self.daemon.lock:
+                    self.daemon.pending_prompts.pop(prompt_key, None)
             if choice == "reject":
                 self.send_json(403, {"message": "Rejected"})
                 return
-            if choice == "always":
-                verified_fp = fetch_peer_cert_fingerprint(client_ip, peer_port)
-                if verified_fp and (not sender_fp or secrets.compare_digest(verified_fp, sender_fp)):
-                    self.daemon.remember_device(verified_fp, sender_alias, sender_model, sender_type)
+            if choice == "always" and peer_cert_fp:
+                self.daemon.remember_device(peer_cert_fp, sender_alias, sender_model, sender_type)
 
         # Check if this is a pure text/preview transfer (LocalSend sends text via preview)
         all_preview_text = True
@@ -1621,7 +2218,7 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                 "isText": True,
                 "size": len(combined.encode("utf-8")),
                 "sender": sender_alias,
-                "senderFingerprint": sender_fp,
+                "senderFingerprint": peer_cert_fp,
                 "timestamp": int(time.time()),
             })
             show_received_notification(sender_alias, [], text_preview=combined)
@@ -1651,18 +2248,29 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
 
         first_fname = next(iter(session_files.values()))["fileName"] if session_files else ""
         with self.daemon.lock:
+            now_insert = time.time()
+            expired = [
+                sid for sid, sess in self.daemon.sessions.items()
+                if now_insert - float(sess.get("createdAt") or 0) > SESSION_TTL_SECONDS
+            ]
+            for sid in expired:
+                self.daemon.sessions.pop(sid, None)
+            if len(self.daemon.sessions) >= MAX_ACTIVE_SESSIONS:
+                self.send_json(429, {"message": "Too many active transfers"})
+                return
             self.daemon.sessions[session_id] = {
                 "id": session_id,
                 "ip": client_ip,
                 "senderAlias": sender_alias,
-                "senderFingerprint": sender_fp,
+                "senderFingerprint": peer_cert_fp,
+                "verifiedFingerprint": peer_cert_fp,
                 "files": session_files,
                 "acceptedTotalBytes": total_declared,
                 "totalBytesReceived": 0,
                 "currentFile": first_fname,
                 "cancelled": False,
                 "notified": False,
-                "createdAt": time.time(),
+                "createdAt": now_insert,
             }
         self.daemon.write_state()
 
@@ -1676,13 +2284,27 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(400, {"message": "Missing parameters"})
             return
 
+        upload_cert_fp = (
+            self.connection.get_peer_cert_fingerprint()
+            if isinstance(self.connection, _OpenSSLServerConn)
+            else ""
+        )
+
         with self.daemon.lock:
             session = self.daemon.sessions.get(session_id)
             if not session or session.get("cancelled"):
                 self.send_json(403, {"message": "Invalid session"})
                 return
+            if time.time() - float(session.get("createdAt") or 0) > SESSION_TTL_SECONDS:
+                self.daemon.sessions.pop(session_id, None)
+                self.send_json(403, {"message": "Session expired"})
+                return
             if session["ip"] != self.client_address[0]:
                 self.send_json(403, {"message": "IP mismatch"})
+                return
+            expected_fp = str(session.get("verifiedFingerprint") or "")
+            if expected_fp and (not upload_cert_fp or not secrets.compare_digest(upload_cert_fp, expected_fp)):
+                self.send_json(403, {"message": "Client certificate mismatch"})
                 return
             finfo = session["files"].get(file_id)
             if not finfo or not secrets.compare_digest(finfo["token"], token):
@@ -1762,19 +2384,26 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             with os.fdopen(fd, "wb") as out_f:
                 if "chunked" in transfer_encoding:
+                    saw_eof_chunk = False
                     while True:
                         line = self.rfile.readline(MAX_CHUNK_LINE_BYTES + 1)
                         if not line:
-                            break
-                        if len(line) > MAX_CHUNK_LINE_BYTES or not line.endswith(b"\n"):
+                            raise IOError("Unexpected EOF before terminating chunk")
+                        if len(line) > MAX_CHUNK_LINE_BYTES or not line.endswith(b"\r\n"):
                             raise ValueError("Invalid chunk header line")
-                        chunk_size_str = line.split(b";", 1)[0].strip()
+                        chunk_size_str = line[:-2].split(b";", 1)[0].strip()
+                        if not _CHUNK_SIZE_RE.fullmatch(chunk_size_str):
+                            raise ValueError("Invalid chunk size")
                         chunk_size = int(chunk_size_str, 16)
-                        if chunk_size < 0:
-                            raise ValueError("Negative chunk size")
                         if chunk_size == 0:
-                            # Consume trailing CRLF
-                            self.rfile.readline(MAX_CHUNK_LINE_BYTES)
+                            # Consume optional trailers through empty CRLF line
+                            for _ in range(64):
+                                trailer = self.rfile.readline(MAX_CHUNK_LINE_BYTES + 1)
+                                if not trailer or trailer in (b"\r\n", b"\n"):
+                                    break
+                                if len(trailer) > MAX_CHUNK_LINE_BYTES:
+                                    raise ValueError("Invalid chunk trailer")
+                            saw_eof_chunk = True
                             break
                         if written + chunk_size > max_allowed:
                             raise _PayloadTooLargeError("Chunk exceeds accepted file size")
@@ -1785,7 +2414,11 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                                 raise IOError("Unexpected EOF in chunked upload")
                             _write_checked(out_f, buf)
                             rem -= len(buf)
-                        self.rfile.read(2)  # trailing CRLF
+                        crlf = self.rfile.read(2)
+                        if crlf != b"\r\n":
+                            raise ValueError("Invalid chunk terminator")
+                    if not saw_eof_chunk:
+                        raise IOError("Incomplete chunked upload")
                 elif content_length_hdr is not None:
                     rem = int(content_length_hdr)
                     while rem > 0:
@@ -1810,6 +2443,8 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                 tmp_path.unlink(missing_ok=True)
                 with self.daemon.lock:
                     finfo["inProgress"] = False
+                    finfo["bytesReceived"] = 0
+                    session["totalBytesReceived"] = max(0, int(session.get("totalBytesReceived") or 0) - written)
                 self.send_json(422, {"message": "SHA-256 mismatch"})
                 return
 
@@ -1819,8 +2454,7 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                     finfo["inProgress"] = False
                     self.send_json(403, {"message": "Cancelled"})
                     return
-                dest = unique_dest_path(save_dir, finfo["fileName"])
-                os.replace(tmp_path, dest)
+                dest = commit_temp_file_unique(tmp_path, save_dir, finfo["fileName"])
                 finfo["bytesReceived"] = written
                 finfo["inProgress"] = False
                 finfo["done"] = True
@@ -1868,9 +2502,9 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                         acts = ["open", "Open", "folder", "Show Folder"]
                         def _on_act(act: str, path: Path = p0) -> None:
                             if act == "open":
-                                subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                _spawn_reaped(["xdg-open", str(path)])
                             elif act == "folder":
-                                subprocess.Popen(["xdg-open", str(path.parent)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                _spawn_reaped(["xdg-open", str(path.parent)])
                         nid = dbus_notify(f"Received from {sender_alias}", body, actions=acts, sticky=False, transient=False, timeout_ms=5000)
                         if nid > 0:
                             self.daemon.notify_watcher.register(nid, on_action=_on_act)
@@ -1880,7 +2514,7 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
                         body = f"{len(saved_paths)} files ({format_size(total_sz)}) saved to {folder.name}"
                         def _on_multi(act: str, d: Path = folder) -> None:
                             if act == "folder":
-                                subprocess.Popen(["xdg-open", str(d)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                _spawn_reaped(["xdg-open", str(d)])
                         nid = dbus_notify(f"Received from {sender_alias}", body, actions=["folder", "Open Folder"], sticky=False, transient=False, timeout_ms=5000)
                         if nid > 0:
                             self.daemon.notify_watcher.register(nid, on_action=_on_multi)
@@ -1921,9 +2555,26 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def handle_cancel(self, qs: dict[str, list[str]]) -> None:
         session_id = (qs.get("sessionId") or [""])[0]
+        cancel_cert_fp = (
+            self.connection.get_peer_cert_fingerprint()
+            if isinstance(self.connection, _OpenSSLServerConn)
+            else ""
+        )
         with self.daemon.lock:
-            session = self.daemon.sessions.pop(session_id, None)
+            session = self.daemon.sessions.get(session_id)
             if session:
+                if time.time() - float(session.get("createdAt") or 0) > SESSION_TTL_SECONDS:
+                    self.daemon.sessions.pop(session_id, None)
+                    self.send_json(403, {"message": "Session expired"})
+                    return
+                if session.get("ip") != self.client_address[0]:
+                    self.send_json(403, {"message": "IP mismatch"})
+                    return
+                expected_fp = str(session.get("verifiedFingerprint") or "")
+                if expected_fp and (not cancel_cert_fp or not secrets.compare_digest(cancel_cert_fp, expected_fp)):
+                    self.send_json(403, {"message": "Client certificate mismatch"})
+                    return
+                self.daemon.sessions.pop(session_id, None)
                 session["cancelled"] = True
         self.daemon.write_state()
         self.send_json(200, None)
@@ -2139,18 +2790,27 @@ def cmd_send(target: str, file_paths: list[str]) -> int:
 
     _write_outbound("waiting", paths[0].name, 0, 0)
 
+    expected_peer_fp = str(peer.get("fingerprint") or "").strip().upper()
+    is_direct_ip = not bool(expected_peer_fp)
+    if not is_direct_ip and not _FP_HEX_RE.fullmatch(expected_peer_fp):
+        dbus_notify("LocalSend Send Failed", f"Invalid certificate fingerprint for {peer_alias}.", sticky=False, transient=False, timeout_ms=5000, urgency=2)
+        return 1
+    require_pin = not is_direct_ip
+
     try:
         try:
             code, resp = http_json_request(
                 peer["ip"],
                 int(peer.get("port") or DEFAULT_PORT),
-                str(peer.get("protocol") or "https"),
+                "https",
                 "POST",
                 "/api/localsend/v2/prepare-upload",
                 {"info": my_info, "files": files_meta},
                 cert_file,
                 key_file,
                 timeout=90.0,
+                expected_fingerprint=expected_peer_fp,
+                require_pin=require_pin,
             )
         except Exception as exc:
             dbus_notify("LocalSend Send Failed", f"Could not reach {peer_alias}: {exc}", sticky=False, transient=False, timeout_ms=5000, urgency=2)
@@ -2184,14 +2844,15 @@ def cmd_send(target: str, file_paths: list[str]) -> int:
             q = urllib.parse.urlencode({"sessionId": session_id, "fileId": fid, "token": token})
             upload_path = f"/api/localsend/v2/upload?{q}"
             try:
-                proto = str(peer.get("protocol") or "https")
-                if proto == "https":
-                    ctx = make_client_ssl_context(cert_file, key_file)
-                    conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                        peer["ip"], int(peer.get("port") or DEFAULT_PORT), timeout=300.0, context=ctx
-                    )
-                else:
-                    conn = http.client.HTTPConnection(peer["ip"], int(peer.get("port") or DEFAULT_PORT), timeout=300.0)
+                ctx = make_client_ssl_context(cert_file, key_file)
+                conn: http.client.HTTPConnection = _PinnedHTTPSConnection(
+                    peer["ip"],
+                    int(peer.get("port") or DEFAULT_PORT),
+                    timeout=300.0,
+                    context=ctx,
+                    expected_fingerprint=expected_peer_fp,
+                    require_pin=require_pin,
+                )
                 try:
                     size = p.stat().st_size
                     conn.putrequest("POST", upload_path)
@@ -2210,7 +2871,7 @@ def cmd_send(target: str, file_paths: list[str]) -> int:
                                 _write_outbound("transferring", p.name, sent_count, bytes_sent_total)
                                 last_emit = now
                     uresp = conn.getresponse()
-                    uresp.read()
+                    uresp.read(65536)
                     if uresp.status != 200:
                         raise RuntimeError(f"HTTP {uresp.status}")
                     sent_count += 1
@@ -2378,6 +3039,9 @@ def main(argv: list[str]) -> int:
         if len(args) < 1:
             return 1
         fp = args[0].strip().upper()
+        if not _FP_HEX_RE.fullmatch(fp):
+            print("Invalid device certificate fingerprint", file=sys.stderr)
+            return 1
         alias = args[1] if len(args) > 1 else fp[:8]
         model = args[2] if len(args) > 2 else ""
         dtype = args[3] if len(args) > 3 else "mobile"

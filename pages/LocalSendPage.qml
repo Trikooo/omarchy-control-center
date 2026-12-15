@@ -408,6 +408,7 @@ Flickable {
             spacing: Style.space(4)
 
             PillButton {
+              visible: !!modelData.verified || !!modelData.isRemembered
               theme: page.theme
               active: !!modelData.isRemembered
               text: modelData.isRemembered ? "󰓎" : "󰓒"

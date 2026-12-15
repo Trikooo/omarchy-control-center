@@ -295,9 +295,9 @@ Flickable {
           font.letterSpacing: 0.8
         }
 
-        // Wi-Fi Password Row (masked with reveal + copy)
+        // Wi-Fi Password Row (fetched lazily on reveal/copy, never eagerly retained)
         RowLayout {
-          visible: String(page.d.password || "") !== ""
+          visible: !!page.d.hasPassword
           width: parent.width
           spacing: Style.space(6)
 
@@ -314,7 +314,7 @@ Flickable {
             textFormat: Text.PlainText
             text: page.copiedKey === "psk"
               ? root.tr("net.copied")
-              : (page.showPassword ? String(page.d.password || "") : "••••••••••")
+              : (page.showPassword && root.wifiDetailPsk !== "" ? root.wifiDetailPsk : "••••••••••")
             color: page.copiedKey === "psk" ? theme.accent : theme.fg
             font.family: theme.fontFamily
             font.pixelSize: Style.font.caption
@@ -330,7 +330,11 @@ Flickable {
             iconText: page.showPassword ? "󰈉" : "󰈈"
             active: page.showPassword
             Layout.alignment: Qt.AlignVCenter
-            onClicked: page.showPassword = !page.showPassword
+            onClicked: {
+              page.showPassword = !page.showPassword
+              if (page.showPassword) root.fetchWifiDetailPsk(false)
+              else root.wifiDetailPsk = ""
+            }
           }
 
           IconBadge {
@@ -339,7 +343,11 @@ Flickable {
             iconText: "󰆏"
             active: false
             Layout.alignment: Qt.AlignVCenter
-            onClicked: page.copyVal("psk", page.d.password)
+            onClicked: {
+              root.fetchWifiDetailPsk(true)
+              page.copiedKey = "psk"
+              copiedTimer.restart()
+            }
           }
         }
 

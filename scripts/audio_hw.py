@@ -204,7 +204,7 @@ def main() -> int:
         card_idx = args[1].strip()
         numid = args[2].strip()
         val = args[3].strip()
-        if card_idx.isdigit() and numid.isdigit() and re.fullmatch(r"[A-Za-z0-9_. +-]{1,32}", val):
+        if re.fullmatch(r"[0-9]+", card_idx) and re.fullmatch(r"[0-9]+", numid) and re.fullmatch(r"[A-Za-z0-9_. +-]{1,32}", val):
             try:
                 subprocess.run(
                     ["amixer", "-c", card_idx, "cset", f"numid={numid}", "--", val],
