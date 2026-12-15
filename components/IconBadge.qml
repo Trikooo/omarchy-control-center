@@ -12,6 +12,7 @@ Rectangle {
   property bool active: false
   property bool urgent: false
   property bool interactive: true
+  property bool ghost: false
   readonly property bool hasSvg: String(iconSource) !== ""
   signal clicked()
 
@@ -22,7 +23,9 @@ Rectangle {
     ? Qt.rgba(theme.urgent.r, theme.urgent.g, theme.urgent.b, 0.22)
     : (active
       ? theme.badgeOnFill
-      : (badgeMouse.containsMouse && interactive ? Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.18) : theme.badgeOffFill))
+      : (badgeMouse.containsMouse && interactive
+        ? Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, ghost ? 0.12 : 0.18)
+        : (ghost ? "transparent" : theme.badgeOffFill)))
 
   Behavior on color { ColorAnimation { duration: Style.duration(120) } }
 
@@ -33,7 +36,11 @@ Rectangle {
     fontFamily: theme.fontFamily
     fontSize: Math.round(badge.size * 0.50)
     paintedSize: Math.round(badge.size * 0.52)
-    color: badge.urgent ? theme.urgent : (badge.active ? theme.badgeOnText : theme.badgeOffText)
+    color: badge.urgent
+      ? theme.urgent
+      : (badge.active
+        ? theme.badgeOnText
+        : (badge.ghost ? (badgeMouse.containsMouse ? theme.fg : theme.dimFg) : theme.badgeOffText))
   }
 
   Item {

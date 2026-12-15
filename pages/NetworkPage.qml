@@ -476,6 +476,7 @@ Flickable {
             size: Style.space(26)
             iconText: "󰋼"
             active: false
+            ghost: true
             Layout.alignment: Qt.AlignVCenter
             onClicked: root.openWifiDetail(modelData.ssid)
           }
@@ -543,6 +544,7 @@ Flickable {
               size: Style.space(24)
               iconText: "󰋼"
               active: false
+              ghost: true
               Layout.alignment: Qt.AlignVCenter
               onClicked: root.openWifiDetail(modelData.ssid)
             }
