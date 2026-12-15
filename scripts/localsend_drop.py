@@ -1798,9 +1798,22 @@ class LocalSendDaemon:
     def run(self) -> None:
         ensure_dirs()
         lock_fd = os.open(str(LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+        acquired = False
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
         except OSError:
+            rev = probe_daemon_rev()
+            if 0 < rev < DAEMON_REV:
+                _stop_running_daemon()
+                for _ in range(25):
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+        if not acquired:
             os.close(lock_fd)
             return
 
@@ -2616,11 +2629,28 @@ def probe_daemon_rev() -> int:
 
 
 def is_service_running() -> bool:
-    return probe_daemon_rev() >= 0
+    return probe_daemon_rev() >= DAEMON_REV
 
 
 def is_autostart_enabled() -> bool:
     return bool(load_config().get("autostart", False))
+
+
+def _lock_is_free() -> bool:
+    if not LOCK_FILE.exists():
+        return True
+    try:
+        fd = os.open(str(LOCK_FILE), os.O_RDWR, 0o600)
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def _spawn_detached_daemon() -> None:
@@ -2633,24 +2663,52 @@ def _spawn_detached_daemon() -> None:
     )
 
 
-def _stop_running_daemon() -> None:
-    if send_ctl("stop"):
-        for _ in range(25):
-            if not send_ctl("ping"):
-                break
-            time.sleep(0.08)
+def _stop_running_daemon() -> bool:
+    if not send_ctl("stop"):
+        return probe_daemon_rev() < 0 and _lock_is_free()
+    for _ in range(40):
+        if probe_daemon_rev() < 0 and _lock_is_free():
+            return True
+        time.sleep(0.1)
+    return probe_daemon_rev() < 0 and _lock_is_free()
+
+
+def _start_and_wait_daemon() -> int:
+    _spawn_detached_daemon()
+    for _ in range(30):
+        rev = probe_daemon_rev()
+        if rev >= DAEMON_REV:
+            return rev
+        time.sleep(0.1)
+    return probe_daemon_rev()
+
+
+def _replace_outdated_builtin_daemon() -> int:
+    """Stop and replace an outdated built-in receiver (0 < rev < DAEMON_REV) automatically."""
+    rev = probe_daemon_rev()
+    if 0 < rev < DAEMON_REV:
+        if _stop_running_daemon():
+            return _start_and_wait_daemon()
+        return probe_daemon_rev()
+    return rev
 
 
 def get_status() -> dict[str, Any]:
     cfg = load_config()
     _, _, fp = ensure_certificate()
-    rev = probe_daemon_rev()
-    running = rev >= 0
-    legacy_warning = (
-        "Old localsend-drop.service is still running. Disable it (see README Update) and restart the shell."
-        if (running and rev < DAEMON_REV)
-        else ""
-    )
+    rev = _replace_outdated_builtin_daemon()
+    running = rev >= DAEMON_REV
+    if rev == 0:
+        legacy_warning = (
+            "Old localsend-drop.service is still running. Disable it (see README Update) and restart the shell."
+        )
+    elif 0 < rev < DAEMON_REV:
+        legacy_warning = (
+            "An older LocalSend receiver is still running and could not be replaced automatically. "
+            "Stop it and restart LocalSend."
+        )
+    else:
+        legacy_warning = ""
     autostart = is_autostart_enabled()
 
     if running and STATE_FILE.exists():
@@ -2954,12 +3012,9 @@ def main(argv: list[str]) -> int:
         return 0
 
     if cmd == "on":
-        if not is_service_running():
-            _spawn_detached_daemon()
-            for _ in range(25):
-                if send_ctl("ping"):
-                    break
-                time.sleep(0.1)
+        rev = _replace_outdated_builtin_daemon()
+        if rev < 0:
+            _start_and_wait_daemon()
         print(json.dumps(get_status(), ensure_ascii=False))
         return 0
 
@@ -2969,14 +3024,10 @@ def main(argv: list[str]) -> int:
         return 0
 
     if cmd == "toggle":
-        if is_service_running():
+        if probe_daemon_rev() >= 0:
             _stop_running_daemon()
         else:
-            _spawn_detached_daemon()
-            for _ in range(25):
-                if send_ctl("ping"):
-                    break
-                time.sleep(0.1)
+            _start_and_wait_daemon()
         print(json.dumps(get_status(), ensure_ascii=False))
         return 0
 
