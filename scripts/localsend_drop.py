@@ -191,6 +191,50 @@ def ensure_certificate() -> tuple[Path, Path, str]:
     return CERT_FILE, KEY_FILE, fingerprint
 
 
+_FP_HEX_RE = re.compile(r"^[0-9A-F]{64}$")
+
+
+def fetch_peer_cert_fingerprint(ip: str, port: int, timeout: float = 2.5) -> str:
+    """Connect to a peer's LocalSend HTTPS listener, complete TLS handshake, and return SHA-256(DER)."""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return ""
+    if not ip or not (1024 <= p <= 65535):
+        return ""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    raw_sock: socket.socket | None = None
+    tls_sock: ssl.SSLSocket | None = None
+    try:
+        raw_sock = socket.create_connection((ip, p), timeout=timeout)
+        tls_sock = ctx.wrap_socket(raw_sock, server_hostname=ip, do_handshake_on_connect=False)
+        _do_tls_handshake_with_deadline(tls_sock, time.monotonic() + timeout)
+        der = tls_sock.getpeercert(binary_form=True)
+        if not der:
+            return ""
+        return hashlib.sha256(der).hexdigest().upper()
+    except Exception:
+        return ""
+    finally:
+        for s in (tls_sock, raw_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
+def verify_peer_certificate(ip: str, port: int, expected_fp: str, timeout: float = 2.5) -> bool:
+    """Verify via TLS handshake that (ip, port) proves possession of the private key for expected_fp."""
+    fp = str(expected_fp or "").strip().upper()
+    if not _FP_HEX_RE.fullmatch(fp):
+        return False
+    actual = fetch_peer_cert_fingerprint(ip, port, timeout=timeout)
+    return bool(actual) and secrets.compare_digest(actual, fp)
+
+
 def get_lan_ip() -> str:
     """Best-effort primary non-loopback IPv4 address."""
     try:
@@ -1511,7 +1555,28 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
 
         with self.daemon.lock:
             auto_all = bool(self.daemon.cfg.get("autoAcceptAll", False))
-        trusted = self.daemon.is_remembered(sender_fp)
+            known_peer = self.daemon.peers.get(sender_fp)
+        try:
+            peer_port = int(sender_info.get("port") or (known_peer.get("port") if known_peer else DEFAULT_PORT) or DEFAULT_PORT)
+        except (TypeError, ValueError):
+            peer_port = DEFAULT_PORT
+
+        # Never bypass confirmation from an unauthenticated JSON fingerprint alone:
+        # require cryptographic TLS proof (either incoming client cert or verified TLS
+        # handshake back to the peer's LocalSend HTTPS server) matching the remembered cert.
+        trusted = False
+        if self.daemon.is_remembered(sender_fp) and _FP_HEX_RE.fullmatch(sender_fp):
+            peer_der = None
+            try:
+                if isinstance(self.connection, ssl.SSLSocket):
+                    peer_der = self.connection.getpeercert(binary_form=True)
+            except Exception:
+                peer_der = None
+            if peer_der:
+                conn_fp = hashlib.sha256(peer_der).hexdigest().upper()
+                trusted = secrets.compare_digest(conn_fp, sender_fp)
+            if not trusted:
+                trusted = verify_peer_certificate(client_ip, peer_port, sender_fp)
 
         if not (trusted or auto_all):
             if pending_count >= MAX_PENDING_PROMPTS:
@@ -1522,8 +1587,10 @@ class LocalSendRequestHandler(http.server.BaseHTTPRequestHandler):
             if choice == "reject":
                 self.send_json(403, {"message": "Rejected"})
                 return
-            if choice == "always" and sender_fp:
-                self.daemon.remember_device(sender_fp, sender_alias, sender_model, sender_type)
+            if choice == "always":
+                verified_fp = fetch_peer_cert_fingerprint(client_ip, peer_port)
+                if verified_fp and (not sender_fp or secrets.compare_digest(verified_fp, sender_fp)):
+                    self.daemon.remember_device(verified_fp, sender_alias, sender_model, sender_type)
 
         # Check if this is a pure text/preview transfer (LocalSend sends text via preview)
         all_preview_text = True
