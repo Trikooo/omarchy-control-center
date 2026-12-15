@@ -1,10 +1,21 @@
 # Omarchy Control Center
 
-A macOS-style Control Center for Omarchy.
+A macOS-style Control Center for Omarchy with smooth, AirDrop-like LocalSend built right in.
 
-![Preview](preview.png)
+![Omarchy Control Center and LocalSend](preview.png)
 
-## What it does
+## Built-in LocalSend (like AirDrop)
+
+Send and receive files between your PC and phone without opening a separate app every time:
+
+- Turn LocalSend on or off in one click right from the Control Center, or set it to start automatically on login.
+- Get native desktop Accept / Reject notifications when someone sends you something.
+- Remember trusted devices (like your iPhone or Mac) so their transfers are accepted automatically with zero clicks.
+- Track active transfers in a clean floating progress bar, or send files straight back to nearby devices from the panel.
+
+## Everything else included
+
+![Display and Sound controls](assets/preview-details.png)
 
 - **Make it yours**: Drag widgets to reorder them, hide anything you don't use, and choose when the media player shows up.
 - **Live system monitor**: See CPU, GPU, memory, disk, and network activity at a glance, sort top apps by CPU or RAM, and close misbehaving ones right from the panel.
@@ -12,7 +23,6 @@ A macOS-style Control Center for Omarchy.
 - **Better sound controls**: Clean device names, per-app volume sliders, a live mic level meter, a one-click mic mute button on the main screen, and hardware switches (like +48V phantom power, AIR, and direct monitor) when you plug in a USB audio interface.
 - **Full Wi-Fi & network panel**: Live ping, speed, and IP info, one-click Wi-Fi QR sharing and speed tests, quick DNS switching (DHCP, Cloudflare, Google, Custom), and a details page for any network where you can reveal or copy saved passwords, toggle auto-connect, or forget it.
 - **Cleaner Bluetooth**: Splits devices into Connected (with battery bars), Paired, and Nearby so finding and managing devices is fast.
-- **AirDrop-like LocalSend built in**: Send and receive files with your phone or other devices right from the panel, get native Accept/Reject notifications, remember trusted devices for automatic acceptance, and watch transfers finish in a floating progress bar. No extra setup needed.
 - **Fast navigation**: Use your mouse's back and forward side buttons just like a browser, or jump around with keyboard shortcuts (`w`, `b`, `l`, `s`, `d`, `a`, `n`, `m`, `,`, `Esc`, `Alt+Left`/`Alt+Right`).
 
 ## Install
