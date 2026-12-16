@@ -11,7 +11,11 @@ Flickable {
   required property var theme
 
   property string draggingKey: ""
-  property real dragStartY: 0
+  property var dragOrder: []
+  property real dragStartMouseY: 0
+  property real dragStartRowY: 0
+  property real dragCurrentRowY: 0
+  readonly property var effectiveOrder: draggingKey !== "" && dragOrder.length > 0 ? dragOrder : root.layoutOrder
 
   function sectionMeta(key) {
     if (key === "bento") return { icon: "󰀂", title: root.tr("custom.secBento"), sub: root.tr("custom.secBentoSub") }
@@ -30,6 +34,7 @@ Flickable {
   interactive: draggingKey === ""
   boundsBehavior: Flickable.StopAtBounds
   ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+  TouchpadScroll { flickable: page }
 
   // Reusable compact toggle chip component for individual tiles
   component TileChip: Rectangle {
@@ -165,15 +170,18 @@ Flickable {
           elide: Text.ElideRight
         }
 
-        Column {
+        Item {
           id: orderList
           width: parent.width
-          spacing: Style.space(5)
           readonly property int rowHeight: Style.space(42)
-          readonly property int rowStep: rowHeight + spacing
+          readonly property int rowSpacing: Style.space(5)
+          readonly property int rowStep: rowHeight + rowSpacing
+          implicitHeight: Math.max(0, root.defaultSectionOrder.length * rowStep - rowSpacing)
+          height: implicitHeight
 
+          // Fixed immutable model so delegates are never destroyed mid-drag.
           Repeater {
-            model: root.layoutOrder
+            model: root.defaultSectionOrder
             delegate: Rectangle {
               id: secRow
               required property string modelData
@@ -181,26 +189,33 @@ Flickable {
               readonly property var meta: page.sectionMeta(modelData)
               readonly property bool enabledVal: root.isSectionEnabled(modelData)
               readonly property bool isDragging: page.draggingKey === modelData
+              readonly property bool isGrabbed: dragMouse.pressed || isDragging
+              readonly property int slotIndex: {
+                var idx = page.effectiveOrder.indexOf(modelData)
+                return idx >= 0 ? idx : index
+              }
 
               width: orderList.width
               height: orderList.rowHeight
+              z: isGrabbed ? 100 : 1
+              y: isDragging ? page.dragCurrentRowY : slotIndex * orderList.rowStep
+              scale: isGrabbed ? 1.02 : 1.0
               radius: Math.min(theme.radius, Style.space(4))
-              color: isDragging
-                ? theme.cardActiveFill
-                : (rowHover.containsMouse ? theme.cardHoverFill : Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.04))
+              color: isGrabbed
+                ? Qt.tint(theme.bg, theme.cardActiveFill)
+                : (dragMouse.containsMouse ? theme.cardHoverFill : Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.04))
               border.width: 1
-              border.color: isDragging ? theme.accent : theme.cardBorder
-              opacity: enabledVal || isDragging ? 1.0 : 0.62
+              border.color: isGrabbed ? theme.accent : (dragMouse.containsMouse ? theme.cardHoverBorder : theme.cardBorder)
+              opacity: enabledVal || isGrabbed ? 1.0 : 0.62
 
-              Behavior on color { ColorAnimation { duration: Style.duration(110) } }
-              Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
-
-              MouseArea {
-                id: rowHover
-                anchors.fill: parent
-                hoverEnabled: true
-                acceptedButtons: Qt.NoButton
+              Behavior on y {
+                enabled: !secRow.isDragging
+                NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic }
               }
+              Behavior on scale {
+                NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic }
+              }
+              Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
 
               RowLayout {
                 anchors.fill: parent
@@ -208,82 +223,162 @@ Flickable {
                 anchors.rightMargin: Style.space(8)
                 spacing: Style.space(6)
 
-                // Drag handle
+                // Full-width draggable grab region (grip handle + icon + title/subtitle)
                 Item {
-                  width: Style.space(18)
-                  height: parent.height
-                  Layout.alignment: Qt.AlignVCenter
+                  Layout.fillWidth: true
+                  Layout.fillHeight: true
 
-                  Text {
-                    anchors.centerIn: parent
-                    textFormat: Text.PlainText
-                    text: "󰇙"
-                    color: (dragMouse.containsMouse || secRow.isDragging) ? theme.accent : theme.subtleFg
-                    font.family: theme.fontFamily
-                    font.pixelSize: Style.font.body
+                  RowLayout {
+                    anchors.fill: parent
+                    spacing: Style.space(6)
+
+                    // Lucide grip-vertical 6-dot handle (24x24 geometry)
+                    Item {
+                      width: Style.space(18)
+                      height: parent.height
+                      Layout.alignment: Qt.AlignVCenter
+
+                      Item {
+                        id: gripIcon
+                        anchors.centerIn: parent
+                        width: Style.space(16)
+                        height: Style.space(16)
+                        readonly property int dotSize: Math.max(2, Math.round(width * 4 / 24))
+                        readonly property color dotColor: (dragMouse.containsMouse || dragMouse.pressed || secRow.isDragging)
+                          ? theme.fg
+                          : theme.subtleFg
+
+                        Repeater {
+                          model: [
+                            { cx: 9, cy: 5 },  { cx: 15, cy: 5 },
+                            { cx: 9, cy: 12 }, { cx: 15, cy: 12 },
+                            { cx: 9, cy: 19 }, { cx: 15, cy: 19 }
+                          ]
+                          delegate: Rectangle {
+                            required property var modelData
+                            width: gripIcon.dotSize
+                            height: gripIcon.dotSize
+                            radius: width / 2
+                            x: Math.round(gripIcon.width * modelData.cx / 24 - width / 2)
+                            y: Math.round(gripIcon.height * modelData.cy / 24 - height / 2)
+                            color: gripIcon.dotColor
+                          }
+                        }
+                      }
+                    }
+
+                    IconBadge {
+                      theme: page.theme
+                      size: Style.space(26)
+                      iconText: secRow.meta.icon
+                      active: secRow.enabledVal
+                      interactive: false
+                      Layout.alignment: Qt.AlignVCenter
+                    }
+
+                    Column {
+                      Layout.fillWidth: true
+                      Layout.alignment: Qt.AlignVCenter
+                      spacing: 1
+
+                      Text {
+                        width: parent.width
+                        textFormat: Text.PlainText
+                        text: secRow.meta.title
+                        color: theme.fg
+                        font.family: theme.uiFontFamily
+                        font.pixelSize: Style.font.bodySmall
+                        font.weight: Font.Medium
+                        maximumLineCount: 1
+                        elide: Text.ElideRight
+                      }
+
+                      Text {
+                        width: parent.width
+                        textFormat: Text.PlainText
+                        text: secRow.meta.sub
+                        color: theme.dimFg
+                        font.family: theme.uiFontFamily
+                        font.pixelSize: Style.font.caption - 2
+                        maximumLineCount: 1
+                        elide: Text.ElideRight
+                      }
+                    }
+                  }
+
+                  HoverHandler {
+                    cursorShape: secRow.isGrabbed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                   }
 
                   MouseArea {
                     id: dragMouse
                     anchors.fill: parent
                     hoverEnabled: true
-                    cursorShape: secRow.isDragging ? Qt.ClosedHandCursor : Qt.SizeVerCursor
+                    preventStealing: true
+                    cursorShape: secRow.isGrabbed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+
+                    property bool dragActive: false
+                    property real pressMouseY: 0
+                    property real pressRowY: 0
+
+                    function orderChanged(a, b) {
+                      if (!a || !b || a.length !== b.length) return true
+                      for (var i = 0; i < a.length; i++) {
+                        if (a[i] !== b[i]) return true
+                      }
+                      return false
+                    }
+
                     onPressed: function(mouse) {
-                      page.draggingKey = secRow.modelData
-                      page.dragStartY = mapToItem(orderList, mouse.x, mouse.y).y
+                      if (mouse.button !== Qt.LeftButton) return
+                      dragActive = false
+                      var startIdx = root.layoutOrder.indexOf(secRow.modelData)
+                      pressRowY = Math.max(0, startIdx) * orderList.rowStep
+                      pressMouseY = mapToItem(orderList, mouse.x, mouse.y).y
                     }
                     onPositionChanged: function(mouse) {
+                      if (!pressed) return
+                      var curMouseY = mapToItem(orderList, mouse.x, mouse.y).y
+                      var dy = curMouseY - pressMouseY
+                      if (!dragActive) {
+                        if (Math.abs(dy) < 3) return
+                        dragActive = true
+                        page.dragOrder = root.layoutOrder.slice()
+                        page.dragStartRowY = pressRowY
+                        page.dragStartMouseY = pressMouseY
+                        page.dragCurrentRowY = pressRowY
+                        page.draggingKey = secRow.modelData
+                      }
                       if (page.draggingKey !== secRow.modelData) return
-                      var curY = mapToItem(orderList, mouse.x, mouse.y).y
-                      var dy = curY - page.dragStartY
-                      var curIdx = root.layoutOrder.indexOf(secRow.modelData)
-                      if (curIdx < 0) return
-                      if (dy > orderList.rowStep * 0.6 && curIdx < root.layoutOrder.length - 1) {
-                        root.moveSection(curIdx, curIdx + 1)
-                        page.dragStartY += orderList.rowStep
-                      } else if (dy < -orderList.rowStep * 0.6 && curIdx > 0) {
-                        root.moveSection(curIdx, curIdx - 1)
-                        page.dragStartY -= orderList.rowStep
+                      var maxY = Math.max(0, (page.dragOrder.length - 1) * orderList.rowStep)
+                      var nextY = Math.max(0, Math.min(maxY, page.dragStartRowY + (curMouseY - page.dragStartMouseY)))
+                      page.dragCurrentRowY = nextY
+                      var curIdx = page.dragOrder.indexOf(secRow.modelData)
+                      var targetIdx = Math.max(0, Math.min(page.dragOrder.length - 1, Math.round(nextY / orderList.rowStep)))
+                      if (curIdx >= 0 && targetIdx !== curIdx) {
+                        var arr = page.dragOrder.slice()
+                        var moved = arr.splice(curIdx, 1)[0]
+                        arr.splice(targetIdx, 0, moved)
+                        page.dragOrder = arr
                       }
                     }
-                    onReleased: page.draggingKey = ""
-                    onCanceled: page.draggingKey = ""
-                  }
-                }
-
-                IconBadge {
-                  theme: page.theme
-                  size: Style.space(26)
-                  iconText: secRow.meta.icon
-                  active: secRow.enabledVal
-                  interactive: false
-                  Layout.alignment: Qt.AlignVCenter
-                }
-
-                Column {
-                  Layout.fillWidth: true
-                  Layout.alignment: Qt.AlignVCenter
-                  spacing: 1
-
-                  Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: secRow.meta.title
-                    color: theme.fg
-                    font.family: theme.uiFontFamily
-                    font.pixelSize: Style.font.bodySmall
-                    font.weight: Font.Medium
-                    elide: Text.ElideRight
-                  }
-
-                  Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    text: secRow.meta.sub
-                    color: theme.dimFg
-                    font.family: theme.uiFontFamily
-                    font.pixelSize: Style.font.caption - 2
-                    elide: Text.ElideRight
+                    onReleased: function(mouse) {
+                      if (!dragActive) return
+                      dragActive = false
+                      if (page.draggingKey !== secRow.modelData) return
+                      var committed = page.dragOrder.slice()
+                      if (orderChanged(committed, root.layoutOrder)) {
+                        root.setSectionOrder(committed)
+                      }
+                      page.draggingKey = ""
+                      page.dragOrder = []
+                    }
+                    onCanceled: {
+                      dragActive = false
+                      if (page.draggingKey !== secRow.modelData) return
+                      page.draggingKey = ""
+                      page.dragOrder = []
+                    }
                   }
                 }
 
@@ -296,14 +391,14 @@ Flickable {
                     width: Style.space(22)
                     height: Style.space(22)
                     radius: Math.min(theme.radius, Style.space(3))
-                    color: upMouse.containsMouse && secRow.index > 0 ? theme.cardHoverFill : "transparent"
-                    opacity: secRow.index > 0 ? 1.0 : 0.25
+                    color: upMouse.containsMouse && secRow.slotIndex > 0 ? theme.cardHoverFill : "transparent"
+                    opacity: secRow.slotIndex > 0 ? 1.0 : 0.25
 
                     Text {
                       anchors.centerIn: parent
                       textFormat: Text.PlainText
                       text: "󰅃"
-                      color: upMouse.containsMouse && secRow.index > 0 ? theme.fg : theme.dimFg
+                      color: upMouse.containsMouse && secRow.slotIndex > 0 ? theme.fg : theme.dimFg
                       font.family: theme.fontFamily
                       font.pixelSize: Style.font.bodySmall
                     }
@@ -311,10 +406,10 @@ Flickable {
                     MouseArea {
                       id: upMouse
                       anchors.fill: parent
-                      enabled: secRow.index > 0
+                      enabled: secRow.slotIndex > 0 && page.draggingKey === ""
                       hoverEnabled: true
                       cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                      onClicked: root.moveSection(secRow.index, secRow.index - 1)
+                      onClicked: root.moveSection(secRow.slotIndex, secRow.slotIndex - 1)
                     }
                   }
 
@@ -322,14 +417,14 @@ Flickable {
                     width: Style.space(22)
                     height: Style.space(22)
                     radius: Math.min(theme.radius, Style.space(3))
-                    color: downMouse.containsMouse && secRow.index < root.layoutOrder.length - 1 ? theme.cardHoverFill : "transparent"
-                    opacity: secRow.index < root.layoutOrder.length - 1 ? 1.0 : 0.25
+                    color: downMouse.containsMouse && secRow.slotIndex < page.effectiveOrder.length - 1 ? theme.cardHoverFill : "transparent"
+                    opacity: secRow.slotIndex < page.effectiveOrder.length - 1 ? 1.0 : 0.25
 
                     Text {
                       anchors.centerIn: parent
                       textFormat: Text.PlainText
                       text: "󰅀"
-                      color: downMouse.containsMouse && secRow.index < root.layoutOrder.length - 1 ? theme.fg : theme.dimFg
+                      color: downMouse.containsMouse && secRow.slotIndex < page.effectiveOrder.length - 1 ? theme.fg : theme.dimFg
                       font.family: theme.fontFamily
                       font.pixelSize: Style.font.bodySmall
                     }
@@ -337,10 +432,10 @@ Flickable {
                     MouseArea {
                       id: downMouse
                       anchors.fill: parent
-                      enabled: secRow.index < root.layoutOrder.length - 1
+                      enabled: secRow.slotIndex < page.effectiveOrder.length - 1 && page.draggingKey === ""
                       hoverEnabled: true
                       cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                      onClicked: root.moveSection(secRow.index, secRow.index + 1)
+                      onClicked: root.moveSection(secRow.slotIndex, secRow.slotIndex + 1)
                     }
                   }
                 }
@@ -512,37 +607,6 @@ Flickable {
             }
           }
         }
-
-        Rectangle { width: parent.width; height: 1; color: theme.cardBorder }
-
-        // Media Visibility Mode
-        Column {
-          width: parent.width
-          spacing: Style.space(5)
-
-          Text {
-            textFormat: Text.PlainText
-            text: root.tr("custom.mediaMode")
-            color: theme.dimFg
-            font.family: theme.uiFontFamily
-            font.pixelSize: Style.font.caption - 1
-            font.weight: Font.Bold
-            font.letterSpacing: 0.6
-          }
-
-          SegmentedPills {
-            theme: page.theme
-            width: parent.width
-            itemHeight: Style.space(26)
-            items: [
-              { label: root.tr("custom.mediaAuto"), value: "auto" },
-              { label: root.tr("custom.mediaAlways"), value: "always" },
-              { label: root.tr("custom.mediaHidden"), value: "hidden" }
-            ]
-            currentValue: root.mediaMode
-            onSelected: function(idx, val) { root.setLayoutPref("mediaMode", String(val)) }
-          }
-        }
       }
     }
 
@@ -567,33 +631,6 @@ Flickable {
           font.weight: Font.Bold
           font.letterSpacing: 0.8
         }
-
-        PrefSwitchRow {
-          title: root.tr("custom.micMute")
-          subtitle: root.tr("custom.micMuteSub")
-          checked: root.showMicMuteOnSound
-          onToggled: root.setLayoutPref("showMicMuteOnSound", !root.showMicMuteOnSound)
-        }
-
-        Rectangle { width: parent.width; height: 1; color: theme.cardBorder }
-
-        PrefSwitchRow {
-          title: root.tr("custom.mouseNav")
-          subtitle: root.tr("custom.mouseNavSub")
-          checked: root.mouseSideNavEnabled
-          onToggled: root.setLayoutPref("mouseSideNav", !root.mouseSideNavEnabled)
-        }
-
-        Rectangle { width: parent.width; height: 1; color: theme.cardBorder }
-
-        PrefSwitchRow {
-          title: root.tr("custom.barScroll")
-          subtitle: root.tr("custom.barScrollSub")
-          checked: root.barScrollVolumeEnabled
-          onToggled: root.setLayoutPref("barScrollVolume", !root.barScrollVolumeEnabled)
-        }
-
-        Rectangle { width: parent.width; height: 1; color: theme.cardBorder }
 
         PrefSwitchRow {
           title: root.tr("custom.keyNav")

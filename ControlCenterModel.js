@@ -775,11 +775,64 @@ function friendlyDeviceLabel(node, fallback) {
   var fb = String(fallback || "Device")
   if (!node) return fb
   if (node.isStream) {
-    var sRaw = String(node.nickname || node.description || node.name || fb).trim()
-    return sRaw || fb
+    return streamAppName(node, fb)
   }
   var info = describeAudioNode(node, !node.isSink, null)
   return info.title || fb
+}
+
+function nodeProps(node) {
+  return node && node.ready && node.properties ? node.properties : {}
+}
+
+function cleanStreamText(s) {
+  return String(s || "").replace(/\s+/g, " ").trim()
+}
+
+function streamAppName(node, fallback) {
+  var fb = String(fallback || "Application")
+  if (!node) return fb
+  var p = nodeProps(node)
+  var raw = cleanStreamText(
+    p["application.name"]
+      || node.nickname
+      || node.description
+      || p["node.name"]
+      || node.name
+      || fb
+  )
+  return raw || fb
+}
+
+function streamMediaTitle(node, appName) {
+  if (!node) return ""
+  var p = nodeProps(node)
+  var title = cleanStreamText(p["media.name"] || "")
+  if (!title) return ""
+  var low = title.toLowerCase()
+  var appLow = cleanStreamText(appName || "").toLowerCase()
+  if (low === appLow) return ""
+  if (low === "playback" || low === "audiostream" || low === "audio stream" || low === "audio-src" || low === "output") {
+    return ""
+  }
+  return title
+}
+
+function groupAudioStreams(nodes, fallback) {
+  var list = nodes && nodes.length ? nodes : []
+  var groups = []
+  var byKey = {}
+  for (var i = 0; i < list.length; i++) {
+    var n = list[i]
+    if (!n || !n.audio) continue
+    var app = streamAppName(n, fallback)
+    var key = app.toLowerCase()
+    if (!byKey[key]) {
+      byKey[key] = true
+      groups.push({ key: key, appName: app })
+    }
+  }
+  return groups
 }
 
 function isHeadphones(node) {
@@ -820,10 +873,17 @@ function btDeviceGlyph(dev, fallback) {
   if (!dev) return "󰂯"
   var icon = String(dev.icon || "").toLowerCase()
   var name = btDeviceLabel(dev, fallback).toLowerCase()
-  if (icon.indexOf("audio") !== -1 || icon.indexOf("head") !== -1 || name.indexOf("airpods") !== -1 || name.indexOf("buds") !== -1 || name.indexOf("wh-") !== -1 || name.indexOf("wf-") !== -1) return "󰋋"
-  if (icon.indexOf("mouse") !== -1 || name.indexOf("mouse") !== -1 || name.indexOf("mx master") !== -1) return "󰍽"
+  if (icon.indexOf("audio") !== -1 || icon.indexOf("head") !== -1
+      || name.indexOf("airpods") !== -1 || name.indexOf("buds") !== -1
+      || name.indexOf("soundcore") !== -1 || name.indexOf("sleep") !== -1
+      || name.indexOf("ear") !== -1 || name.indexOf("headphone") !== -1
+      || name.indexOf("headset") !== -1 || name.indexOf("beats") !== -1
+      || name.indexOf("bose") !== -1 || name.indexOf("sennheiser") !== -1
+      || name.indexOf("wh-") !== -1 || name.indexOf("wf-") !== -1) return "󰋋"
+  if (icon.indexOf("speaker") !== -1 || name.indexOf("speaker") !== -1 || name.indexOf("jbl") !== -1 || name.indexOf("sonos") !== -1 || name.indexOf("homepod") !== -1) return "󰓃"
+  if (icon.indexOf("mouse") !== -1 || name.indexOf("mouse") !== -1 || name.indexOf("trackpad") !== -1 || name.indexOf("mx master") !== -1) return "󰍽"
   if (icon.indexOf("keyboard") !== -1 || name.indexOf("keyboard") !== -1 || name.indexOf("keychron") !== -1 || name.indexOf("mx keys") !== -1) return "󰌌"
-  if (icon.indexOf("phone") !== -1) return "󰄜"
+  if (icon.indexOf("phone") !== -1 || name.indexOf("iphone") !== -1 || name.indexOf("pixel") !== -1) return "󰄜"
   if (icon.indexOf("input-gaming") !== -1 || name.indexOf("controller") !== -1 || name.indexOf("dualshock") !== -1 || name.indexOf("dualsense") !== -1 || name.indexOf("xbox") !== -1) return "󰊗"
   return "󰂯"
 }

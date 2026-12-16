@@ -10,8 +10,12 @@ Item {
   required property var theme
   property string title: ""
   property string backLabel: "Back"
-  property bool showToggle: false
-  property bool toggleChecked: false
+  // Atomic { key: "wifi"|"bluetooth"|"localsend", checked: bool } or null.
+  // Rebuilds ToggleSwitch only when `key` changes so opening a sub-page never
+  // plays a false slide animation from another page's state.
+  property var toggleState: null
+  readonly property bool showToggle: toggleState !== null
+  readonly property string _toggleKey: toggleState ? String(toggleState.key || "") : ""
   property string actionText: ""
   property bool actionActive: false
   signal backClicked()
@@ -85,13 +89,28 @@ Item {
     elide: Text.ElideRight
   }
 
-  ToggleSwitch {
-    visible: nav.showToggle
+  // Recreate the switch per page so switching into Wi-Fi/Bluetooth/LocalSend
+  // renders its real initial state without animating from the previous page's state.
+  Loader {
+    id: toggleLoader
+    active: nav.showToggle
+    visible: active
     anchors.right: parent.right
     anchors.verticalCenter: parent.verticalCenter
-    checked: nav.toggleChecked
-    foreground: theme.fg
-    onToggled: nav.toggled()
+    sourceComponent: Component {
+      ToggleSwitch {
+        checked: !!(nav.toggleState && nav.toggleState.checked)
+        foreground: nav.theme.fg
+        onToggled: nav.toggled()
+      }
+    }
+  }
+
+  on_ToggleKeyChanged: {
+    if (nav.showToggle && toggleLoader.active) {
+      toggleLoader.active = false
+      toggleLoader.active = Qt.binding(function() { return nav.showToggle })
+    }
   }
 
   PillButton {

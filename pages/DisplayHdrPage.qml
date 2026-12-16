@@ -32,6 +32,7 @@ Flickable {
   interactive: !whiteSlider.dragging && !brightSlider.dragging && !satSlider.dragging
   boundsBehavior: Flickable.StopAtBounds
   ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+  TouchpadScroll { flickable: page }
 
   Column {
     id: col
@@ -214,7 +215,7 @@ Flickable {
             }
           }
 
-          PanelSlider {
+          ControlSlider {
             id: whiteSlider
             bar: root.bar
             width: parent.width
@@ -253,7 +254,7 @@ Flickable {
             }
           }
 
-          PanelSlider {
+          ControlSlider {
             id: brightSlider
             bar: root.bar
             width: parent.width
@@ -292,7 +293,7 @@ Flickable {
             }
           }
 
-          PanelSlider {
+          ControlSlider {
             id: satSlider
             bar: root.bar
             width: parent.width

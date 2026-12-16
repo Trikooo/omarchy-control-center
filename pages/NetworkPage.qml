@@ -93,6 +93,7 @@ Flickable {
   clip: true
   boundsBehavior: Flickable.StopAtBounds
   ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+  TouchpadScroll { flickable: page }
 
   Column {
     id: col

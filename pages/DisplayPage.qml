@@ -145,6 +145,7 @@ Flickable {
   interactive: !dispBrightSlider.dragging && !textSlider.dragging && !nlSlider.dragging
   boundsBehavior: Flickable.StopAtBounds
   ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+  TouchpadScroll { flickable: page }
 
   Column {
     id: col
@@ -333,7 +334,7 @@ Flickable {
             onClicked: root.setBrightness(root.activeMonitorBrightness >= 75 ? 35 : 100, page.activeMon ? page.activeMon.name : "")
           }
 
-          PanelSlider {
+          ControlSlider {
             id: dispBrightSlider
             bar: root.bar
             width: parent.width - brBadge.width - parent.spacing
@@ -645,7 +646,7 @@ Flickable {
             }
           }
 
-          PanelSlider {
+          ControlSlider {
             id: textSlider
             bar: root.bar
             Layout.fillWidth: true
@@ -937,7 +938,7 @@ Flickable {
           }
         }
 
-        PanelSlider {
+        ControlSlider {
           id: nlSlider
           bar: root.bar
           width: parent.width

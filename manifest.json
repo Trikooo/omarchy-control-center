@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "trikoo.control-center",
   "name": "Omarchy Control Center",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "Trikooo",
   "license": "MIT",
   "description": "Customizable Control Center widget for Omarchy with system telemetry, display/HDR settings, audio/USB DSP controls, Wi-Fi inspector, Bluetooth, and LocalSend.",
@@ -19,17 +19,9 @@
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "showMediaAlways": false,
       "language": "auto"
     },
     "schema": [
-      {
-        "key": "showMediaAlways",
-        "type": "boolean",
-        "label": "Always show the media player card",
-        "description": "Keep the Now Playing card visible even when no MPRIS player is active.",
-        "defaultValue": false
-      },
       {
         "key": "language",
         "type": "string",

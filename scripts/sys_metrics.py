@@ -166,7 +166,7 @@ class NvmlReader:
 
 
 def _find_cpu_temp_path() -> Path | None:
-    preferred = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz")
+    preferred = ("coretemp", "k10temp", "zenpower", "macsmc_soc_die", "macsmc_hwmon", "cpu_thermal", "acpitz")
     found: dict[str, Path] = {}
     hwmon_root = Path("/sys/class/hwmon")
     if not hwmon_root.exists():
@@ -186,7 +186,7 @@ def _find_cpu_temp_path() -> Path | None:
                 lbl = lbl_file.read_text(encoding="utf-8").strip().lower()
             except Exception:
                 pass
-            if "package" in lbl or "tctl" in lbl or "tdie" in lbl:
+            if "package" in lbl or "tctl" in lbl or "tdie" in lbl or "soc die" in lbl:
                 best = tfile
                 break
             if best is None:
@@ -218,17 +218,57 @@ def _read_cpu_model() -> str:
 
 _WHOLE_DISK_RE = re.compile(r"^(nvme\d+n\d+|sd[a-z]+|vd[a-z]+|mmcblk\d+)$")
 _SKIP_IFACE_PREFIXES = ("lo", "docker", "br-", "veth", "virbr", "podman")
+_SKIP_FS_TYPES = {
+    "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2",
+    "pstore", "bpf", "tracefs", "debugfs", "securityfs", "hugetlbfs",
+    "mqueue", "fusectl", "configfs", "ramfs", "autofs", "efivarfs",
+    "squashfs", "overlay", "nsfs", "rpc_pipefs", "binfmt_misc",
+    "fuse.portal", "fuse.gvfsd-fuse", "fuse.doc",
+}
+
+
+def _find_disk_temp_path() -> Path | None:
+    try:
+        for hw in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
+            name_p = hw / "name"
+            if not name_p.is_file():
+                continue
+            name = name_p.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            if name in ("nvme", "drivetemp"):
+                t1 = hw / "temp1_input"
+                if t1.is_file():
+                    return t1
+    except Exception:
+        pass
+    return None
+
+
+def _read_primary_disk_model() -> str:
+    try:
+        for blk in sorted(Path("/sys/block").iterdir()):
+            if not _WHOLE_DISK_RE.match(blk.name):
+                continue
+            model_p = blk / "device" / "model"
+            if model_p.is_file():
+                raw = " ".join(model_p.read_text(encoding="utf-8", errors="ignore").split())
+                if raw:
+                    return raw
+    except Exception:
+        pass
+    return ""
 
 
 class TelemetrySampler:
     def __init__(self) -> None:
         self._nvml = NvmlReader()
         self._cpu_temp_path = _find_cpu_temp_path()
+        self._disk_temp_path = _find_disk_temp_path()
+        self._disk_model = _read_primary_disk_model()
         self._cpu_model = _read_cpu_model()
         self._freq_paths = sorted(Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpufreq/scaling_cur_freq"))
         self._prev_cpu: dict[str, tuple[int, int]] = {}
         self._prev_net: tuple[float, int, int] | None = None
-        self._prev_disk: tuple[float, int, int] | None = None
+        self._prev_disk: tuple[float, int, int, int, int, int, int, int] | None = None
         # Prime deltas once for streaming
         self._read_cpu_raw()
         self._read_net_raw()
@@ -364,38 +404,176 @@ class TelemetrySampler:
         tx_kbps = max(0.0, (tx_total - prev[2]) / dt / 1024.0)
         return round(rx_kbps, 1), round(tx_kbps, 1)
 
-    def _read_disk_io_raw(self) -> tuple[float, float]:
+    def _read_disk_temp(self) -> float:
+        if self._disk_temp_path is None:
+            return -1.0
+        try:
+            raw = int(self._disk_temp_path.read_text(encoding="utf-8").strip())
+            c = raw / 1000.0 if raw > 200 else float(raw)
+            if 0.0 < c < 130.0:
+                return round(c, 1)
+        except Exception:
+            pass
+        return -1.0
+
+    def _read_disk_io_raw(self) -> dict:
         now = time.monotonic()
+        r_ops = 0
         r_sec = 0
+        r_ms = 0
+        w_ops = 0
         w_sec = 0
+        w_ms = 0
+        in_flight = 0
+        io_ms = 0
         try:
             with open("/proc/diskstats", "r", encoding="utf-8") as f:
                 for line in f:
                     cols = line.split()
-                    if len(cols) < 10:
+                    if len(cols) < 13:
                         continue
                     dev = cols[2]
                     if not _WHOLE_DISK_RE.match(dev):
                         continue
+                    r_ops += int(cols[3])
                     r_sec += int(cols[5])
+                    r_ms += int(cols[6])
+                    w_ops += int(cols[7])
                     w_sec += int(cols[9])
+                    w_ms += int(cols[10])
+                    in_flight += int(cols[11])
+                    io_ms += int(cols[12])
         except Exception:
-            return 0.0, 0.0
+            return {
+                "readKbps": 0.0, "writeKbps": 0.0,
+                "readMbps": 0.0, "writeMbps": 0.0,
+                "readIops": 0, "writeIops": 0, "iops": 0,
+                "readLatencyMs": 0.0, "writeLatencyMs": 0.0, "latencyMs": 0.0,
+                "busyPercent": 0, "queueDepth": 0,
+            }
 
         prev = self._prev_disk
-        self._prev_disk = (now, r_sec, w_sec)
+        self._prev_disk = (now, r_ops, r_sec, r_ms, w_ops, w_sec, w_ms, io_ms)
         if prev is None:
-            return 0.0, 0.0
+            return {
+                "readKbps": 0.0, "writeKbps": 0.0,
+                "readMbps": 0.0, "writeMbps": 0.0,
+                "readIops": 0, "writeIops": 0, "iops": 0,
+                "readLatencyMs": 0.0, "writeLatencyMs": 0.0, "latencyMs": 0.0,
+                "busyPercent": 0, "queueDepth": max(0, in_flight),
+            }
         dt = now - prev[0]
         if dt <= 0.05:
-            return 0.0, 0.0
+            return {
+                "readKbps": 0.0, "writeKbps": 0.0,
+                "readMbps": 0.0, "writeMbps": 0.0,
+                "readIops": 0, "writeIops": 0, "iops": 0,
+                "readLatencyMs": 0.0, "writeLatencyMs": 0.0, "latencyMs": 0.0,
+                "busyPercent": 0, "queueDepth": max(0, in_flight),
+            }
+
+        dr_ops = max(0, r_ops - prev[1])
+        dr_sec = max(0, r_sec - prev[2])
+        dr_ms = max(0, r_ms - prev[3])
+        dw_ops = max(0, w_ops - prev[4])
+        dw_sec = max(0, w_sec - prev[5])
+        dw_ms = max(0, w_ms - prev[6])
+        dio_ms = max(0, io_ms - prev[7])
+
         # Sectors are 512 bytes
-        r_mbps = max(0.0, ((r_sec - prev[1]) * 512.0) / dt / (1024.0 * 1024.0))
-        w_mbps = max(0.0, ((w_sec - prev[2]) * 512.0) / dt / (1024.0 * 1024.0))
-        return round(r_mbps, 1), round(w_mbps, 1)
+        r_kbps = (dr_sec * 512.0) / dt / 1024.0
+        w_kbps = (dw_sec * 512.0) / dt / 1024.0
+        r_mbps = r_kbps / 1024.0
+        w_mbps = w_kbps / 1024.0
+        r_iops = int(round(dr_ops / dt))
+        w_iops = int(round(dw_ops / dt))
+        r_lat = (dr_ms / dr_ops) if dr_ops > 0 else 0.0
+        w_lat = (dw_ms / dw_ops) if dw_ops > 0 else 0.0
+        tot_ops = dr_ops + dw_ops
+        avg_lat = ((dr_ms + dw_ms) / tot_ops) if tot_ops > 0 else 0.0
+        busy_pct = max(0, min(100, int(round((dio_ms / (dt * 1000.0)) * 100.0))))
+
+        return {
+            "readKbps": round(r_kbps, 1),
+            "writeKbps": round(w_kbps, 1),
+            "readMbps": round(r_mbps, 1),
+            "writeMbps": round(w_mbps, 1),
+            "readIops": r_iops,
+            "writeIops": w_iops,
+            "iops": r_iops + w_iops,
+            "readLatencyMs": round(r_lat, 2 if r_lat < 10.0 else 1),
+            "writeLatencyMs": round(w_lat, 2 if w_lat < 10.0 else 1),
+            "latencyMs": round(avg_lat, 2 if avg_lat < 10.0 else 1),
+            "busyPercent": busy_pct,
+            "queueDepth": max(0, in_flight),
+        }
+
+    def _read_mounts(self) -> list[dict]:
+        mounts: list[dict] = []
+        seen_devs: set[str] = set()
+        try:
+            with open("/proc/mounts", "r", encoding="utf-8") as f:
+                lines = f.readlines()
+        except Exception:
+            return mounts
+
+        candidates: list[tuple[str, str, str]] = []
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            dev, mnt, fstype = parts[0], parts[1].replace("\\040", " "), parts[2]
+            if fstype in _SKIP_FS_TYPES or not dev.startswith("/dev/"):
+                continue
+            if mnt.startswith(("/snap/", "/var/lib/docker", "/var/lib/containers")):
+                continue
+            candidates.append((dev, mnt, fstype))
+
+        # Prioritize "/" first, then shorter mount paths so btrfs subvolumes collapse cleanly
+        candidates.sort(key=lambda t: (0 if t[1] == "/" else 1, len(t[1]), t[1]))
+        for dev, mnt, fstype in candidates:
+            if dev in seen_devs:
+                continue
+            try:
+                st = os.statvfs(mnt)
+                total = st.f_blocks * st.f_frsize
+                if total < 64 * 1024 * 1024:
+                    continue
+                avail = st.f_bavail * st.f_frsize
+                used = max(0, total - avail)
+                pct = max(0, min(100, int(round((used / total) * 100.0))))
+                seen_devs.add(dev)
+                mounts.append({
+                    "mount": mnt,
+                    "fsType": fstype,
+                    "usedGb": round(used / (1024.0 ** 3), 1),
+                    "availGb": round(avail / (1024.0 ** 3), 1),
+                    "totalGb": round(total / (1024.0 ** 3), 1),
+                    "percent": pct,
+                })
+                if len(mounts) >= 4:
+                    break
+            except OSError:
+                continue
+        return mounts
 
     def _read_disk(self) -> dict:
-        r_mbps, w_mbps = self._read_disk_io_raw()
+        io = self._read_disk_io_raw()
+        mounts = self._read_mounts()
+        temp = self._read_disk_temp()
+        root_mnt = next((m for m in mounts if m["mount"] == "/"), mounts[0] if mounts else None)
+        if root_mnt is not None:
+            return {
+                "usedGb": round(root_mnt["usedGb"], 0),
+                "availGb": root_mnt["availGb"],
+                "totalGb": round(root_mnt["totalGb"], 0),
+                "percent": root_mnt["percent"],
+                "fsType": root_mnt["fsType"],
+                "model": self._disk_model,
+                "temp": temp,
+                "mounts": mounts,
+                **io,
+            }
         try:
             st = os.statvfs("/")
             total = st.f_blocks * st.f_frsize
@@ -404,13 +582,21 @@ class TelemetrySampler:
             pct = int(round((used / total) * 100.0)) if total > 0 else 0
             return {
                 "usedGb": round(used / (1024.0 ** 3), 0),
+                "availGb": round(avail / (1024.0 ** 3), 1),
                 "totalGb": round(total / (1024.0 ** 3), 0),
                 "percent": max(0, min(100, pct)),
-                "readMbps": r_mbps,
-                "writeMbps": w_mbps,
+                "fsType": "",
+                "model": self._disk_model,
+                "temp": temp,
+                "mounts": mounts,
+                **io,
             }
         except Exception:
-            return {"usedGb": 0, "totalGb": 0, "percent": 0, "readMbps": r_mbps, "writeMbps": w_mbps}
+            return {
+                "usedGb": 0, "availGb": 0, "totalGb": 0, "percent": 0,
+                "fsType": "", "model": self._disk_model, "temp": temp, "mounts": mounts,
+                **io,
+            }
 
     def _read_uptime(self) -> str:
         try:
@@ -493,11 +679,16 @@ class TelemetrySampler:
     def sample(self, include_procs: bool = False) -> dict:
         cpu_pct, cores = self._read_cpu_raw()
         rx_kbps, tx_kbps = self._read_net_raw()
+        try:
+            load1 = round(os.getloadavg()[0], 2)
+        except Exception:
+            load1 = 0.0
         payload = {
             "cpu": {
                 "percent": cpu_pct,
                 "temp": self._read_cpu_temp(),
                 "freqGhz": self._read_cpu_freq_ghz(),
+                "load1": load1,
                 "cores": cores,
             },
             "gpu": self._nvml.read(),

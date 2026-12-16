@@ -79,6 +79,8 @@ Panel {
   // --- Navigation state (Chrome-style Back/Forward history) ---
   // "main" | "wifi" | "wifi-detail" | "bluetooth" | "localsend" | "audio" | "display" | "display-hdr" | "system"
   property string currentPage: "main"
+  property string _prevPage: "main"
+  property int navDirection: 1
   property var navBackStack: []
   property var navForwardStack: []
 
@@ -110,6 +112,7 @@ Panel {
     var target = String(page || "main")
     var ssid = opts && opts.wifiSsid ? String(opts.wifiSsid) : ""
     if (target === currentPage && (target !== "wifi-detail" || ssid === wifiDetailSsid)) return
+    navDirection = 1
     var back = navBackStack.slice()
     back.push(currentNavEntry())
     if (back.length > 24) back.shift()
@@ -119,6 +122,7 @@ Panel {
   }
 
   function navigateBack() {
+    navDirection = -1
     if (navBackStack.length > 0) {
       var back = navBackStack.slice()
       var prev = back.pop()
@@ -156,6 +160,7 @@ Panel {
 
   function navigateForward() {
     if (navForwardStack.length === 0) return false
+    navDirection = 1
     var fwd = navForwardStack.slice()
     var next = fwd.pop()
     var back = navBackStack.slice()
@@ -172,7 +177,6 @@ Panel {
     navForwardStack = []
   }
 
-  readonly property bool showMediaAlways: setting("showMediaAlways", true) !== false
   readonly property string homeDir: Quickshell.env("HOME")
   readonly property string pluginDir: {
     var u = String(Qt.resolvedUrl(".") || "").replace(/^(?:file|qs):\/\//, "").replace(/\/$/, "")
@@ -209,10 +213,6 @@ Panel {
         style: true,
         lock: true
       },
-      mediaMode: "auto",
-      showMicMuteOnSound: true,
-      mouseSideNav: true,
-      barScrollVolume: true,
       keyboardShortcuts: true
     }
   }
@@ -246,17 +246,11 @@ Panel {
         if (raw.tiles[tk] !== undefined) tiles[tk] = !!raw.tiles[tk]
       }
     }
-    var mm = String(raw.mediaMode || "auto")
-    if (mm !== "auto" && mm !== "always" && mm !== "hidden") mm = "auto"
     return {
       version: 1,
       order: orderOut,
       sections: secs,
       tiles: tiles,
-      mediaMode: mm,
-      showMicMuteOnSound: raw.showMicMuteOnSound !== undefined ? !!raw.showMicMuteOnSound : true,
-      mouseSideNav: raw.mouseSideNav !== undefined ? !!raw.mouseSideNav : true,
-      barScrollVolume: raw.barScrollVolume !== undefined ? !!raw.barScrollVolume : true,
       keyboardShortcuts: raw.keyboardShortcuts !== undefined ? !!raw.keyboardShortcuts : true
     }
   }
@@ -278,10 +272,6 @@ Panel {
   }
 
   readonly property var layoutOrder: layoutConfig && Array.isArray(layoutConfig.order) ? layoutConfig.order : defaultSectionOrder
-  readonly property string mediaMode: layoutConfig ? String(layoutConfig.mediaMode || "auto") : "auto"
-  readonly property bool showMicMuteOnSound: layoutConfig ? layoutConfig.showMicMuteOnSound !== false : true
-  readonly property bool mouseSideNavEnabled: layoutConfig ? layoutConfig.mouseSideNav !== false : true
-  readonly property bool barScrollVolumeEnabled: layoutConfig ? layoutConfig.barScrollVolume !== false : true
   readonly property bool keyboardShortcutsEnabled: layoutConfig ? layoutConfig.keyboardShortcuts !== false : true
   property bool customizeResetArmed: false
 
@@ -330,6 +320,13 @@ Panel {
     persistLayoutConfig(next)
   }
 
+  function setSectionOrder(order) {
+    if (!Array.isArray(order)) return
+    var next = normalizeLayoutConfig(layoutConfig)
+    next.order = order.slice()
+    persistLayoutConfig(next)
+  }
+
   function setTileVisible(key, vis) {
     var next = normalizeLayoutConfig(layoutConfig)
     next.tiles[String(key)] = !!vis
@@ -339,9 +336,6 @@ Panel {
   function setLayoutPref(key, val) {
     var next = normalizeLayoutConfig(layoutConfig)
     next[String(key)] = val
-    if (key === "mediaMode") {
-      next.sections.media = (val !== "hidden")
-    }
     persistLayoutConfig(next)
   }
 
@@ -1287,6 +1281,52 @@ Panel {
   readonly property var btPaired: btGroups.paired || []
   readonly property var btDiscovered: btGroups.discovered || []
   property var btPending: ({})
+  readonly property string btInfoScript: pluginDir + "/scripts/bt_info.py"
+  property var btDetails: ({})
+
+  onBtConnectedChanged: {
+    if (opened && currentPage === "bluetooth") refreshBtInfo()
+  }
+
+  function refreshBtInfo() {
+    if (!btEnabled) {
+      btDetails = ({})
+      return
+    }
+    var args = ["/usr/bin/python3", root.btInfoScript]
+    for (var i = 0; i < btConnected.length; i++) {
+      if (btConnected[i] && btConnected[i].address) args.push(String(btConnected[i].address))
+    }
+    if (btInfoProc.running) btInfoProc.running = false
+    btInfoProc.command = args
+    btInfoProc.running = true
+  }
+
+  function setBtTrusted(address, trusted) {
+    var mac = String(address || "").trim()
+    if (!mac) return
+    Quickshell.execDetached(["bluetoothctl", trusted ? "trust" : "untrust", mac])
+    btTrustRefreshTimer.restart()
+  }
+
+  Timer {
+    id: btTrustRefreshTimer
+    interval: 450
+    repeat: false
+    onTriggered: root.refreshBtInfo()
+  }
+
+  Process {
+    id: btInfoProc
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try {
+          var parsed = JSON.parse(String(text || "{}"))
+          if (parsed && typeof parsed === "object") root.btDetails = parsed
+        } catch (e) {}
+      }
+    }
+  }
 
   readonly property string btSubtitle: {
     if (!btAdapter) return tr("bt.noAdapter")
@@ -1418,10 +1458,16 @@ Panel {
   property string activePowerProfile: "performance"
   readonly property string sysMetricsScript: pluginDir + "/scripts/sys_metrics.py"
   property var sysMetrics: ({
-    cpu: { percent: 0, temp: -1, freqGhz: 0, cores: [] },
+    cpu: { percent: 0, temp: -1, freqGhz: 0, load1: 0, cores: [] },
     gpu: { available: false, name: "", percent: 0, temp: -1, vramUsedGb: 0, vramTotalGb: 0, vramPercent: 0, powerW: 0, powerLimitW: 0, clockMhz: 0 },
     ram: { usedGb: 0, cachedGb: 0, totalGb: 0, percent: 0, cachedPercent: 0 },
-    disk: { usedGb: 0, totalGb: 0, percent: 0, readMbps: 0, writeMbps: 0 },
+    disk: {
+      usedGb: 0, availGb: 0, totalGb: 0, percent: 0, fsType: "", model: "", temp: -1,
+      readKbps: 0, writeKbps: 0, readMbps: 0, writeMbps: 0,
+      readIops: 0, writeIops: 0, iops: 0,
+      readLatencyMs: 0, writeLatencyMs: 0, latencyMs: 0,
+      busyPercent: 0, queueDepth: 0, mounts: []
+    },
     net: { rxKbps: 0, txKbps: 0 },
     uptime: "",
     cpuModel: "",
@@ -1432,6 +1478,8 @@ Panel {
   property var sysGpuHistory: []
   property var sysNetRxHistory: []
   property var sysNetTxHistory: []
+  property var sysDiskReadHistory: []
+  property var sysDiskWriteHistory: []
   property int sysHistoryVersion: 0
   readonly property string sysStreamDesiredMode: !opened ? "idle" : (currentPage === "system" ? "full" : "open")
 
@@ -1469,6 +1517,8 @@ Panel {
       root.sysGpuHistory = pushRingSample(root.sysGpuHistory, parsed.gpu && parsed.gpu.available ? parsed.gpu.percent : 0, cap)
       root.sysNetRxHistory = pushRingSample(root.sysNetRxHistory, parsed.net ? parsed.net.rxKbps : 0, cap)
       root.sysNetTxHistory = pushRingSample(root.sysNetTxHistory, parsed.net ? parsed.net.txKbps : 0, cap)
+      root.sysDiskReadHistory = pushRingSample(root.sysDiskReadHistory, parsed.disk ? parsed.disk.readKbps : 0, cap)
+      root.sysDiskWriteHistory = pushRingSample(root.sysDiskWriteHistory, parsed.disk ? parsed.disk.writeKbps : 0, cap)
       root.sysHistoryVersion = root.sysHistoryVersion + 1
     } catch (e) {}
   }
@@ -1487,7 +1537,7 @@ Panel {
     } else if (sysMetrics && sysMetrics.gpu && sysMetrics.gpu.available && Number(sysMetrics.gpu.powerW || 0) > 0) {
       parts.push(Math.round(Number(sysMetrics.gpu.powerW)) + "W")
     }
-    if (sysMetrics && sysMetrics.disk && Number(sysMetrics.disk.totalGb || 0) > 0) {
+    if (sysMetrics && sysMetrics.gpu && sysMetrics.gpu.available && sysMetrics.disk && Number(sysMetrics.disk.totalGb || 0) > 0) {
       parts.push(tr("sys.disk", Math.round(Number(sysMetrics.disk.percent || 0))))
     }
     if (sysMetrics && sysMetrics.uptime) {
@@ -1541,11 +1591,18 @@ Panel {
     return mprisPlayers[idx]
   }
   readonly property bool hasMedia: activePlayer !== null
-  readonly property string mediaTitle: activePlayer && activePlayer.trackTitle ? String(activePlayer.trackTitle) : tr("media.nothingPlaying")
+  function singleLineText(s) {
+    return String(s || "").replace(/\s+/g, " ").trim()
+  }
+
+  readonly property string mediaTitle: {
+    var title = activePlayer && activePlayer.trackTitle ? singleLineText(activePlayer.trackTitle) : ""
+    return title || tr("media.nothingPlaying")
+  }
   readonly property string mediaArtist: {
     if (!activePlayer) return tr("media.player")
-    var artist = String(activePlayer.trackArtist || "").trim()
-    var app = String(activePlayer.identity || activePlayer.desktopEntry || "").trim()
+    var artist = singleLineText(activePlayer.trackArtist)
+    var app = singleLineText(activePlayer.identity || activePlayer.desktopEntry)
     if (artist && app) return artist + " · " + app
     return artist || app || tr("media.label")
   }
@@ -1610,10 +1667,33 @@ Panel {
     resolveVolumeSink()
   }
 
+  Timer {
+    id: closeResetTimer
+    interval: 150
+    repeat: false
+    onTriggered: {
+      if (root.opened) return
+      root.resetNavHistory()
+      root._prevPage = "main"
+      root.currentPage = "main"
+    }
+  }
+
   onOpenedChanged: {
     if (opened) {
+      closeResetTimer.stop()
       resetNavHistory()
-      currentPage = "main"
+      if (currentPage !== "main") {
+        _prevPage = "main"
+        currentPage = "main"
+      }
+      pageSlideAnim.stop()
+      mainColumn.x = 0
+      mainColumn.opacity = 1
+      subPageColumn.x = 0
+      subPageColumn.opacity = 1
+      subPageBody.x = 0
+      subPageBody.opacity = 1
       selectedMonitorName = ""
       wifiPasswordSsid = ""
       wifiPasswordText = ""
@@ -1626,16 +1706,25 @@ Panel {
       wifiPasswordSsid = ""
       wifiPasswordText = ""
       if (wifiDevice) wifiDevice.scannerEnabled = false
+      closeResetTimer.restart()
     }
   }
 
   onCurrentPageChanged: {
+    var prev = _prevPage
+    _prevPage = currentPage
     if (currentPage !== "wifi-detail") {
       wifiDetailPsk = ""
       wifiDetailPskPendingCopy = false
       wifiDetail = ({})
     }
     if (!opened) return
+    if (prev !== currentPage) {
+      var target = currentPage === "main"
+        ? mainColumn
+        : (prev === "main" ? subPageColumn : subPageBody)
+      activePageContainer.runPageTransition(target, navDirection)
+    }
     if (currentPage !== "wifi" && wifiDevice) wifiDevice.scannerEnabled = false
     if (currentPage === "system") {
       if (batteryPresent) refreshPower()
@@ -1646,6 +1735,8 @@ Panel {
       refreshAudioAvailability()
     } else if (currentPage === "wifi") {
       refreshNetwork()
+    } else if (currentPage === "bluetooth") {
+      refreshBtInfo()
     } else if (currentPage === "localsend") {
       refreshLocalSend()
       if (lsRunning) scanLocalSend()
@@ -2181,20 +2272,18 @@ Panel {
     iconComponent: Component {
       Shape {
         id: switchGlyph
-        width: 20
-        height: 20
+        width: 16
+        height: 12
         antialiasing: true
         layer.enabled: true
         layer.samples: 4
 
-        // Top switch (off): 2px outline + 3x3 left knob inset 1px inside
-        // Bottom switch (on): solid bar with 3x3 right cutout knob
         ShapePath {
           fillColor: barButton.foreground
           strokeWidth: 0
           fillRule: ShapePath.OddEvenFill
           PathSvg {
-            path: "M0 0h20v9H0zM2 2v5h16V2z M3 3h3v3H3z M0 11h20v9H0zM14 14v3h3v-3z"
+            path: "M0 0h16v12H0V0ZM1 1v4h9V1H1Zm5 6v4h9V7H6Z"
           }
         }
       }
@@ -2202,22 +2291,13 @@ Panel {
 
     onPressed: function(b) {
       if (b === Qt.RightButton) {
-        if (root.barScrollVolumeEnabled) root.toggleOutputMute()
-        else { root.open(); root.navigateTo("customize") }
+        root.open()
+        root.navigateTo("customize")
       } else if (b === Qt.MiddleButton) {
         root.toggleOutputMute()
       } else {
         root.toggle()
       }
-    }
-
-    onWheelMoved: function(delta) {
-      if (!root.barScrollVolumeEnabled) return
-      var wheel = Util.wheelSteps(root.wheelAccumulator, delta)
-      root.wheelAccumulator = wheel.remainder
-      if (wheel.steps === 0) return
-      var vol = root.setOutputVolume(root.outputVolume + wheel.steps * 0.05)
-      root.showVolumeOsd(vol)
     }
   }
 
@@ -2281,14 +2361,15 @@ Panel {
         }
       }
 
-      // Mouse side buttons (Back / Forward) work anywhere in the panel like Chrome,
-      // without intercepting left/right clicks, wheel scroll, or hover states.
+      // Mouse side buttons (Back / Forward) work anywhere in the panel like Chrome.
+      // Placed at z: -1 (behind activePageContainer) so Back/Forward bubble here
+      // cleanly without ever sitting above child cursor/hover areas.
       MouseArea {
         id: sideNavMouse
         anchors.fill: parent
         anchors.margins: -panel.padding
-        z: 9999
-        enabled: root.mouseSideNavEnabled
+        z: -1
+        enabled: true
         acceptedButtons: Qt.BackButton | Qt.ForwardButton
         hoverEnabled: false
         onPressed: function(mouse) {
@@ -2306,6 +2387,50 @@ Panel {
         id: activePageContainer
         width: parent.width
         implicitHeight: root.currentPage === "main" ? mainColumn.implicitHeight : subPageColumn.implicitHeight
+        height: implicitHeight
+        clip: true
+
+        property Item _slideTarget: null
+        property real _slideFromX: 0
+
+        function runPageTransition(target, dir) {
+          if (!target) return
+          pageSlideAnim.stop()
+          mainColumn.x = 0
+          mainColumn.opacity = 1
+          subPageColumn.x = 0
+          subPageColumn.opacity = 1
+          subPageBody.x = 0
+          subPageBody.opacity = 1
+          var dur = Style.duration(180)
+          if (dur <= 0) return
+          _slideTarget = target
+          _slideFromX = (dir >= 0 ? 1 : -1) * Style.space(18)
+          target.x = _slideFromX
+          target.opacity = 0
+          pageSlideAnim.restart()
+        }
+
+        ParallelAnimation {
+          id: pageSlideAnim
+          NumberAnimation {
+            target: activePageContainer._slideTarget
+            property: "x"
+            from: activePageContainer._slideFromX
+            to: 0
+            duration: Style.duration(180)
+            easing.type: Easing.Bezier
+            easing.bezierCurve: Style.easeOut
+          }
+          NumberAnimation {
+            target: activePageContainer._slideTarget
+            property: "opacity"
+            from: 0
+            to: 1
+            duration: Style.duration(150)
+            easing.type: Easing.OutCubic
+          }
+        }
 
         // =====================================================================
         // MAIN BENTO GRID VIEW (Dynamic macOS-style customizable order & visibility)
@@ -2315,6 +2440,9 @@ Panel {
           visible: root.currentPage === "main"
           width: parent.width
           readonly property int spacing: Style.space(10)
+          // Only animate section y-shifts while actively viewing main (e.g. media
+          // appearing/disappearing); never while opening or navigating back.
+          readonly property bool layoutAnimReady: root.opened && root.currentPage === "main" && !pageSlideAnim.running
 
           function sectionItem(key) {
             if (key === "bento") return topBentoRow
@@ -2326,14 +2454,36 @@ Panel {
             return null
           }
 
+          // Pure data visibility check (independent of mainColumn/panel .visible)
+          // so cards keep their true y positions while closed or on a sub-page.
+          function sectionShown(key) {
+            if (!root.isSectionEnabled(key)) return false
+            if (key === "bento") {
+              return root.tileVisible("wifi") || root.tileVisible("bluetooth") || root.tileVisible("localsend")
+                  || root.tileVisible("dnd") || root.tileVisible("nightlight") || root.tileVisible("stayawake")
+            }
+            if (key === "media") {
+              return root.hasMedia
+            }
+            if (key === "actions") {
+              return root.visibleQuickActions.length > 0
+            }
+            return true
+          }
+
+          function sectionHeight(key) {
+            var it = sectionItem(key)
+            if (!it) return 0
+            return it.height > 0 ? it.height : it.implicitHeight
+          }
+
           function sectionY(key) {
             var order = root.layoutOrder
             var pos = 0
             for (var i = 0; i < order.length; i++) {
               var k = order[i]
               if (k === key) return pos
-              var it = sectionItem(k)
-              if (it && it.visible) pos += (it.height > 0 ? it.height : it.implicitHeight) + spacing
+              if (sectionShown(k)) pos += sectionHeight(k) + spacing
             }
             return pos
           }
@@ -2343,10 +2493,10 @@ Panel {
             var h = 0
             var shown = 0
             for (var i = 0; i < order.length; i++) {
-              var it = sectionItem(order[i])
-              if (it && it.visible) {
+              var k = order[i]
+              if (sectionShown(k)) {
                 if (shown > 0) h += spacing
-                h += (it.height > 0 ? it.height : it.implicitHeight)
+                h += sectionHeight(k)
                 shown++
               }
             }
@@ -2367,7 +2517,7 @@ Panel {
             spacing: Style.space(10)
             readonly property real colWidth: (hasConn && hasFocus) ? Math.floor((width - spacing) / 2) : width
             readonly property int bentoHeight: Style.space(184)
-            Behavior on y { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+            Behavior on y { enabled: mainColumn.layoutAnimReady; NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
 
             BentoCard {
               visible: topBentoRow.hasConn
@@ -2579,7 +2729,7 @@ Panel {
             width: parent.width
             implicitHeight: sysCardCol.implicitHeight + Style.space(16)
             padding: Style.space(8)
-            Behavior on y { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+            Behavior on y { enabled: mainColumn.layoutAnimReady; NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
 
             Column {
               id: sysCardCol
@@ -2588,9 +2738,11 @@ Panel {
               readonly property var cpuObj: root.sysMetrics && root.sysMetrics.cpu ? root.sysMetrics.cpu : ({ percent: 0, temp: -1, freqGhz: 0 })
               readonly property var gpuObj: root.sysMetrics && root.sysMetrics.gpu ? root.sysMetrics.gpu : ({ available: false, percent: 0, temp: -1, powerW: 0 })
               readonly property var ramObj: root.sysMetrics && root.sysMetrics.ram ? root.sysMetrics.ram : ({ usedGb: 0, totalGb: 0, percent: 0, cachedPercent: 0 })
+              readonly property var diskObj: root.sysMetrics && root.sysMetrics.disk ? root.sysMetrics.disk : ({ percent: 0, availGb: 0, totalGb: 0, latencyMs: 0 })
               readonly property bool cpuHot: Number(cpuObj.percent || 0) >= 85 || Number(cpuObj.temp || 0) >= 80
               readonly property bool gpuHot: Number(gpuObj.percent || 0) >= 90 || Number(gpuObj.temp || 0) >= 82
               readonly property bool ramHot: Number(ramObj.percent || 0) >= 88
+              readonly property bool diskHot: Number(diskObj.percent || 0) >= 90 || Number(diskObj.latencyMs || 0) >= 20
 
               CardHeader {
                 theme: themeTokens
@@ -2619,13 +2771,13 @@ Panel {
                 width: parent.width - Style.space(4)
                 anchors.horizontalCenter: parent.horizontalCenter
                 spacing: Style.space(6)
-                readonly property int cols: sysCardCol.gpuObj.available ? 3 : 2
+                readonly property int cols: 3
                 readonly property real tileW: Math.floor((width - spacing * (cols - 1)) / cols)
 
                 // CPU micro-tile
                 Rectangle {
                   width: parent.tileW
-                  height: Style.space(32)
+                  height: Style.space(34)
                   radius: Math.min(themeTokens.radius, Style.space(4))
                   color: Qt.rgba(themeTokens.fg.r, themeTokens.fg.g, themeTokens.fg.b, 0.04)
                   border.width: 1
@@ -2633,10 +2785,10 @@ Panel {
 
                   Column {
                     anchors.fill: parent
-                    anchors.leftMargin: Style.space(6)
-                    anchors.rightMargin: Style.space(6)
+                    anchors.leftMargin: Style.space(7)
+                    anchors.rightMargin: Style.space(7)
                     anchors.topMargin: Style.space(4)
-                    anchors.bottomMargin: Style.space(4)
+                    anchors.bottomMargin: Style.space(5)
                     spacing: Style.space(2)
 
                     RowLayout {
@@ -2653,7 +2805,11 @@ Panel {
                       }
                       Text {
                         textFormat: Text.PlainText
-                        text: Number(sysCardCol.cpuObj.temp || 0) > 0 ? (Math.round(Number(sysCardCol.cpuObj.temp)) + "°C") : "—"
+                        text: Number(sysCardCol.cpuObj.temp || 0) > 0
+                          ? (Math.round(Number(sysCardCol.cpuObj.temp)) + "°C")
+                          : (Number(sysCardCol.cpuObj.freqGhz || 0) > 0
+                              ? (Number(sysCardCol.cpuObj.freqGhz).toFixed(2) + " GHz")
+                              : (Math.round(Number(sysCardCol.cpuObj.percent || 0)) + "%"))
                         color: sysCardCol.cpuHot ? themeTokens.urgent : themeTokens.fg
                         font.family: themeTokens.fontFamily
                         font.pixelSize: Style.font.caption - 1
@@ -2664,9 +2820,11 @@ Panel {
                     Text {
                       width: parent.width
                       textFormat: Text.PlainText
-                      text: Number(sysCardCol.cpuObj.freqGhz || 0) > 0
+                      text: Number(sysCardCol.cpuObj.temp || 0) > 0 && Number(sysCardCol.cpuObj.freqGhz || 0) > 0
                         ? (Number(sysCardCol.cpuObj.freqGhz).toFixed(2) + " GHz")
-                        : (Math.round(Number(sysCardCol.cpuObj.percent || 0)) + "% load")
+                        : (Number(sysCardCol.cpuObj.load1 || 0) > 0
+                            ? ("Load " + Number(sysCardCol.cpuObj.load1).toFixed(2))
+                            : (Math.round(Number(sysCardCol.cpuObj.percent || 0)) + "% load"))
                       color: themeTokens.subtleFg
                       font.family: themeTokens.fontFamily
                       font.pixelSize: Style.font.caption - 2
@@ -2679,7 +2837,7 @@ Panel {
                 Rectangle {
                   visible: !!sysCardCol.gpuObj.available
                   width: parent.tileW
-                  height: Style.space(32)
+                  height: Style.space(34)
                   radius: Math.min(themeTokens.radius, Style.space(4))
                   color: Qt.rgba(themeTokens.fg.r, themeTokens.fg.g, themeTokens.fg.b, 0.04)
                   border.width: 1
@@ -2687,10 +2845,10 @@ Panel {
 
                   Column {
                     anchors.fill: parent
-                    anchors.leftMargin: Style.space(6)
-                    anchors.rightMargin: Style.space(6)
+                    anchors.leftMargin: Style.space(7)
+                    anchors.rightMargin: Style.space(7)
                     anchors.topMargin: Style.space(4)
-                    anchors.bottomMargin: Style.space(4)
+                    anchors.bottomMargin: Style.space(5)
                     spacing: Style.space(2)
 
                     RowLayout {
@@ -2732,7 +2890,7 @@ Panel {
                 // RAM micro-tile with Active + Cached stacked bar
                 Rectangle {
                   width: parent.tileW
-                  height: Style.space(32)
+                  height: Style.space(34)
                   radius: Math.min(themeTokens.radius, Style.space(4))
                   color: Qt.rgba(themeTokens.fg.r, themeTokens.fg.g, themeTokens.fg.b, 0.04)
                   border.width: 1
@@ -2740,8 +2898,8 @@ Panel {
 
                   Column {
                     anchors.fill: parent
-                    anchors.leftMargin: Style.space(6)
-                    anchors.rightMargin: Style.space(6)
+                    anchors.leftMargin: Style.space(7)
+                    anchors.rightMargin: Style.space(7)
                     anchors.topMargin: Style.space(4)
                     anchors.bottomMargin: Style.space(5)
                     spacing: Style.space(4)
@@ -2765,7 +2923,7 @@ Panel {
                           : "—"
                         color: sysCardCol.ramHot ? themeTokens.urgent : themeTokens.fg
                         font.family: themeTokens.fontFamily
-                        font.pixelSize: Style.font.caption - 2
+                        font.pixelSize: Style.font.caption - 1
                         font.weight: Font.DemiBold
                       }
                     }
@@ -2796,6 +2954,65 @@ Panel {
                     }
                   }
                 }
+
+                // DISK micro-tile (matching RAM bar layout, shown when GPU tile is absent)
+                Rectangle {
+                  visible: !sysCardCol.gpuObj.available
+                  width: parent.tileW
+                  height: Style.space(34)
+                  radius: Math.min(themeTokens.radius, Style.space(4))
+                  color: Qt.rgba(themeTokens.fg.r, themeTokens.fg.g, themeTokens.fg.b, 0.04)
+                  border.width: 1
+                  border.color: themeTokens.cardBorder
+
+                  Column {
+                    anchors.fill: parent
+                    anchors.leftMargin: Style.space(7)
+                    anchors.rightMargin: Style.space(7)
+                    anchors.topMargin: Style.space(4)
+                    anchors.bottomMargin: Style.space(5)
+                    spacing: Style.space(4)
+
+                    RowLayout {
+                      width: parent.width
+                      spacing: Style.space(3)
+                      Text {
+                        textFormat: Text.PlainText
+                        text: "DISK"
+                        color: themeTokens.dimFg
+                        font.family: themeTokens.fontFamily
+                        font.pixelSize: Style.font.caption - 1
+                        font.weight: Font.Bold
+                        Layout.fillWidth: true
+                      }
+                      Text {
+                        textFormat: Text.PlainText
+                        text: Number(sysCardCol.diskObj.totalGb || 0) > 0
+                          ? (Math.round(Number(sysCardCol.diskObj.usedGb || 0)) + "/" + Math.round(Number(sysCardCol.diskObj.totalGb)) + "G")
+                          : "—"
+                        color: sysCardCol.diskHot ? themeTokens.urgent : themeTokens.fg
+                        font.family: themeTokens.fontFamily
+                        font.pixelSize: Style.font.caption - 1
+                        font.weight: Font.DemiBold
+                      }
+                    }
+
+                    Rectangle {
+                      width: parent.width
+                      height: Style.space(4)
+                      radius: Math.min(themeTokens.radius, 2)
+                      color: Qt.rgba(themeTokens.fg.r, themeTokens.fg.g, themeTokens.fg.b, 0.12)
+                      clip: true
+
+                      Rectangle {
+                        height: parent.height
+                        width: Math.max(0, Math.min(parent.width, parent.width * (Number(sysCardCol.diskObj.percent || 0) / 100.0)))
+                        color: sysCardCol.diskHot ? themeTokens.urgent : themeTokens.secondaryAccent
+                        Behavior on width { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -2809,7 +3026,7 @@ Panel {
             width: parent.width
             implicitHeight: displayCardCol.implicitHeight + Style.space(16)
             padding: Style.space(8)
-            Behavior on y { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+            Behavior on y { enabled: mainColumn.layoutAnimReady; NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
 
             Column {
               id: displayCardCol
@@ -2838,7 +3055,7 @@ Panel {
                   onClicked: root.setBrightness(root.brightnessPercent >= 75 ? 35 : 100)
                 }
 
-                PanelSlider {
+                ControlSlider {
                   id: brightnessSlider
                   bar: root.bar
                   width: parent.width - sunBadge.width - parent.spacing
@@ -2863,7 +3080,7 @@ Panel {
             width: parent.width
             implicitHeight: soundCardCol.implicitHeight + Style.space(16)
             padding: Style.space(8)
-            Behavior on y { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+            Behavior on y { enabled: mainColumn.layoutAnimReady; NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
 
             Column {
               id: soundCardCol
@@ -2882,7 +3099,7 @@ Panel {
                 width: parent.width - Style.space(4)
                 anchors.horizontalCenter: parent.horizontalCenter
                 spacing: Style.space(10)
-                readonly property bool showMicBtn: root.showMicMuteOnSound && !!root.source
+                readonly property bool showMicBtn: !!root.source
 
                 IconBadge {
                   id: volBadge
@@ -2894,7 +3111,7 @@ Panel {
                   onClicked: root.toggleOutputMute()
                 }
 
-                PanelSlider {
+                ControlSlider {
                   id: volumeSlider
                   bar: root.bar
                   width: parent.width - volBadge.width - parent.spacing - (parent.showMicBtn ? (micMuteBadge.width + parent.spacing) : 0)
@@ -2925,29 +3142,30 @@ Panel {
           // --- ROW 5: Now Playing (Auto-collapses when idle, live seek bar when playing) ---
           BentoCard {
             id: mediaBentoCard
-            visible: root.isSectionEnabled("media") && root.mediaMode !== "hidden" && (root.mediaMode === "always" || root.hasMedia)
+            visible: root.isSectionEnabled("media") && root.hasMedia
             y: mainColumn.sectionY("media")
             theme: themeTokens
             width: parent.width
-            implicitHeight: Style.space(66)
+            implicitHeight: Style.space(root.mediaLength > 0 ? 72 : 66)
             height: implicitHeight
             padding: Style.space(10)
-            Behavior on y { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+            Behavior on y { enabled: mainColumn.layoutAnimReady; NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
 
             Item {
               anchors.fill: parent
+              clip: true
 
               Row {
                 anchors.top: parent.top
                 anchors.left: parent.left
                 anchors.right: parent.right
-                height: parent.height - (root.mediaLength > 0 ? Style.space(6) : 0)
+                height: parent.height - (root.mediaLength > 0 ? Style.space(8) : 0)
                 spacing: Style.space(10)
 
                 Rectangle {
                   id: artBox
-                  width: Style.space(42)
-                  height: Style.space(42)
+                  width: Math.min(Style.space(42), parent.height)
+                  height: width
                   anchors.verticalCenter: parent.verticalCenter
                   radius: Math.min(themeTokens.radius, height / 2)
                   color: root.mediaPlaying ? themeTokens.cardActiveFill : themeTokens.badgeOffFill
@@ -2984,8 +3202,9 @@ Panel {
 
                 Column {
                   anchors.verticalCenter: parent.verticalCenter
-                  width: parent.width - artBox.width - mediaControlsRow.width - parent.spacing * 2
+                  width: Math.max(0, parent.width - artBox.width - mediaControlsRow.width - parent.spacing * 2)
                   spacing: Style.space(2)
+                  clip: true
 
                   Text {
                     width: parent.width
@@ -2995,6 +3214,7 @@ Panel {
                     font.family: themeTokens.uiFontFamily
                     font.pixelSize: Style.font.bodySmall
                     font.weight: Font.DemiBold
+                    maximumLineCount: 1
                     elide: Text.ElideRight
                   }
 
@@ -3005,6 +3225,7 @@ Panel {
                     color: themeTokens.dimFg
                     font.family: themeTokens.uiFontFamily
                     font.pixelSize: Style.font.caption
+                    maximumLineCount: 1
                     elide: Text.ElideRight
                   }
                 }
@@ -3095,7 +3316,7 @@ Panel {
             spacing: Style.space(8)
             readonly property int actionCount: Math.max(1, root.visibleQuickActions.length)
             readonly property real actionW: Math.floor((width - spacing * (actionCount - 1)) / actionCount)
-            Behavior on y { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+            Behavior on y { enabled: mainColumn.layoutAnimReady; NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
 
             Repeater {
               model: root.visibleQuickActions
@@ -3214,9 +3435,13 @@ Panel {
                    (root.currentPage === "display-hdr" ? root.tr("display.hdrTitle") :
                    (root.currentPage === "customize" ? root.tr("custom.title") :
                    (root.currentPage === "system" ? root.tr("sys.title") : root.tr("display.title"))))))))
-            showToggle: root.currentPage === "wifi" || root.currentPage === "bluetooth" || root.currentPage === "localsend"
-            toggleChecked: root.currentPage === "wifi" ? root.wifiEnabled :
-                           (root.currentPage === "bluetooth" ? root.btEnabled : root.lsRunning)
+            toggleState: root.currentPage === "wifi"
+              ? ({ key: "wifi", checked: root.wifiEnabled })
+              : (root.currentPage === "bluetooth"
+                ? ({ key: "bluetooth", checked: root.btEnabled })
+                : (root.currentPage === "localsend"
+                  ? ({ key: "localsend", checked: root.lsRunning })
+                  : null))
             actionText: root.currentPage === "system" ? root.tr("sys.openBtop")
               : (root.currentPage === "customize" ? (root.customizeResetArmed ? root.tr("custom.confirmReset") : root.tr("custom.reset")) : "")
             actionActive: root.currentPage === "customize" && root.customizeResetArmed
@@ -3235,111 +3460,145 @@ Panel {
           PanelSeparator { foreground: themeTokens.fg }
 
           // Lazy-loaded sub-pages keep main open instant and memory lean.
-          Loader {
-            active: root.currentPage === "wifi"
-            visible: active
+          // Wrapping them in subPageBody preserves height during subpage switches
+          // and lets subpage-to-subpage transitions slide smoothly below the header.
+          Item {
+            id: subPageBody
             width: parent.width
-            sourceComponent: Component {
-              NetworkPage {
-                root: subPageColumn.host
-                theme: themeTokens
+            property real lastMeasuredHeight: Style.space(320)
+            readonly property real activeLoaderHeight: {
+              if (wifiPageLoader.active && wifiPageLoader.item) return wifiPageLoader.item.implicitHeight
+              if (wifiDetailPageLoader.active && wifiDetailPageLoader.item) return wifiDetailPageLoader.item.implicitHeight
+              if (bluetoothPageLoader.active && bluetoothPageLoader.item) return bluetoothPageLoader.item.implicitHeight
+              if (audioPageLoader.active && audioPageLoader.item) return audioPageLoader.item.implicitHeight
+              if (displayPageLoader.active && displayPageLoader.item) return displayPageLoader.item.implicitHeight
+              if (displayHdrPageLoader.active && displayHdrPageLoader.item) return displayHdrPageLoader.item.implicitHeight
+              if (localSendPageLoader.active && localSendPageLoader.item) return localSendPageLoader.item.implicitHeight
+              if (systemPageLoader.active && systemPageLoader.item) return systemPageLoader.item.implicitHeight
+              if (customizePageLoader.active && customizePageLoader.item) return customizePageLoader.item.implicitHeight
+              return 0
+            }
+            onActiveLoaderHeightChanged: {
+              if (activeLoaderHeight > 0) lastMeasuredHeight = activeLoaderHeight
+            }
+            implicitHeight: activeLoaderHeight > 0 ? activeLoaderHeight : lastMeasuredHeight
+            height: implicitHeight
+
+            Loader {
+              id: wifiPageLoader
+              active: root.currentPage === "wifi"
+              visible: active
+              width: parent.width
+              sourceComponent: Component {
+                NetworkPage {
+                  root: subPageColumn.host
+                  theme: themeTokens
+                }
               }
             }
-          }
 
-          Loader {
-            active: root.currentPage === "wifi-detail"
-            visible: active
-            width: parent.width
-            sourceComponent: Component {
-              WifiDetailPage {
-                root: subPageColumn.host
-                theme: themeTokens
+            Loader {
+              id: wifiDetailPageLoader
+              active: root.currentPage === "wifi-detail"
+              visible: active
+              width: parent.width
+              sourceComponent: Component {
+                WifiDetailPage {
+                  root: subPageColumn.host
+                  theme: themeTokens
+                }
               }
             }
-          }
 
-          Loader {
-            active: root.currentPage === "bluetooth"
-            visible: active
-            width: parent.width
-            sourceComponent: Component {
-              BluetoothPage {
-                root: subPageColumn.host
-                theme: themeTokens
+            Loader {
+              id: bluetoothPageLoader
+              active: root.currentPage === "bluetooth"
+              visible: active
+              width: parent.width
+              sourceComponent: Component {
+                BluetoothPage {
+                  root: subPageColumn.host
+                  theme: themeTokens
+                }
               }
             }
-          }
 
-          Loader {
-            active: root.currentPage === "audio"
-            visible: active
-            width: parent.width
-            sourceComponent: Component {
-              AudioPage {
-                root: subPageColumn.host
-                theme: themeTokens
+            Loader {
+              id: audioPageLoader
+              active: root.currentPage === "audio"
+              visible: active
+              width: parent.width
+              sourceComponent: Component {
+                AudioPage {
+                  root: subPageColumn.host
+                  theme: themeTokens
+                }
               }
             }
-          }
 
-          Loader {
-            active: root.currentPage === "display"
-            visible: active
-            width: parent.width
-            sourceComponent: Component {
-              DisplayPage {
-                root: subPageColumn.host
-                theme: themeTokens
+            Loader {
+              id: displayPageLoader
+              active: root.currentPage === "display"
+              visible: active
+              width: parent.width
+              sourceComponent: Component {
+                DisplayPage {
+                  root: subPageColumn.host
+                  theme: themeTokens
+                }
               }
             }
-          }
 
-          Loader {
-            active: root.currentPage === "display-hdr"
-            visible: active
-            width: parent.width
-            sourceComponent: Component {
-              DisplayHdrPage {
-                root: subPageColumn.host
-                theme: themeTokens
+            Loader {
+              id: displayHdrPageLoader
+              active: root.currentPage === "display-hdr"
+              visible: active
+              width: parent.width
+              sourceComponent: Component {
+                DisplayHdrPage {
+                  root: subPageColumn.host
+                  theme: themeTokens
+                }
               }
             }
-          }
 
-          Loader {
-            active: root.currentPage === "localsend"
-            visible: active
-            width: parent.width
-            sourceComponent: Component {
-              LocalSendPage {
-                root: subPageColumn.host
-                theme: themeTokens
-                transfersModel: lsTransfersModel
+            Loader {
+              id: localSendPageLoader
+              active: root.currentPage === "localsend"
+              visible: active
+              width: parent.width
+              sourceComponent: Component {
+                LocalSendPage {
+                  root: subPageColumn.host
+                  theme: themeTokens
+                  transfersModel: lsTransfersModel
+                }
               }
             }
-          }
 
-          Loader {
-            active: root.currentPage === "system"
-            visible: active
-            width: parent.width
-            sourceComponent: Component {
-              SystemPage {
-                root: subPageColumn.host
-                theme: themeTokens
+            Loader {
+              id: systemPageLoader
+              active: root.currentPage === "system"
+              visible: active
+              width: parent.width
+              sourceComponent: Component {
+                SystemPage {
+                  root: subPageColumn.host
+                  theme: themeTokens
+                }
               }
             }
-          }
 
-          Loader {
-            active: root.currentPage === "customize"
-            visible: active
-            width: parent.width
-            sourceComponent: Component {
-              CustomizePage {
-                root: subPageColumn.host
-                theme: themeTokens
+            Loader {
+              id: customizePageLoader
+              active: root.currentPage === "customize"
+              visible: active
+              width: parent.width
+              sourceComponent: Component {
+                CustomizePage {
+                  root: subPageColumn.host
+                  theme: themeTokens
+                }
               }
             }
           }

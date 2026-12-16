@@ -15,12 +15,28 @@ Flickable {
   property string confirmKillName: ""
 
   readonly property var m: root.sysMetrics || ({})
-  readonly property var cpu: m.cpu || ({ percent: 0, temp: -1, freqGhz: 0, cores: [] })
+  readonly property var cpu: m.cpu || ({ percent: 0, temp: -1, freqGhz: 0, load1: 0, cores: [] })
   readonly property var gpu: m.gpu || ({ available: false, name: "", percent: 0, temp: -1, vramUsedGb: 0, vramTotalGb: 0, vramPercent: 0, powerW: 0, powerLimitW: 0, clockMhz: 0 })
   readonly property var ram: m.ram || ({ usedGb: 0, cachedGb: 0, totalGb: 0, percent: 0, cachedPercent: 0 })
-  readonly property var disk: m.disk || ({ usedGb: 0, totalGb: 0, percent: 0, readMbps: 0, writeMbps: 0 })
+  readonly property var disk: m.disk || ({
+    usedGb: 0, availGb: 0, totalGb: 0, percent: 0, fsType: "", model: "", temp: -1,
+    readKbps: 0, writeKbps: 0, readMbps: 0, writeMbps: 0,
+    readIops: 0, writeIops: 0, iops: 0,
+    readLatencyMs: 0, writeLatencyMs: 0, latencyMs: 0,
+    busyPercent: 0, queueDepth: 0, mounts: []
+  })
+  readonly property var diskMounts: disk && disk.mounts && disk.mounts.length ? disk.mounts : []
+  readonly property int diskMountsCount: diskMounts.length
   readonly property var net: m.net || ({ rxKbps: 0, txKbps: 0 })
   readonly property var cores: Array.isArray(cpu.cores) ? cpu.cores : []
+  readonly property int peakCorePercent: {
+    var peak = 0
+    for (var i = 0; i < cores.length; i++) {
+      var v = Math.round(Number(cores[i] || 0))
+      if (v > peak) peak = v
+    }
+    return peak
+  }
   readonly property var procs: {
     if (procSort === "mem" && Array.isArray(m.topProcessesMem) && m.topProcessesMem.length > 0) {
       return m.topProcessesMem
@@ -42,6 +58,7 @@ Flickable {
   readonly property string uptimeStr: String(m.uptime || "")
   readonly property bool cpuHot: Number(cpu.percent || 0) >= 85 || Number(cpu.temp || 0) >= 80
   readonly property bool gpuHot: Number(gpu.percent || 0) >= 90 || Number(gpu.temp || 0) >= 82
+  readonly property bool diskHot: Number(disk.percent || 0) >= 90 || Number(disk.latencyMs || 0) >= 20 || Number(disk.busyPercent || 0) >= 85
 
   function fmtGbPair(used, total, decimals) {
     var u = Number(used || 0)
@@ -57,6 +74,19 @@ Flickable {
     return v.toFixed(1) + " KB/s"
   }
 
+  function fmtLatency(ms) {
+    var v = Number(ms || 0)
+    if (v <= 0) return "0.0 ms"
+    if (v >= 10) return Math.round(v) + " ms"
+    return v.toFixed(1) + " ms"
+  }
+
+  function fmtIops(n) {
+    var v = Math.max(0, Math.round(Number(n || 0)))
+    if (v >= 1000) return (v / 1000.0).toFixed(1) + "k"
+    return String(v)
+  }
+
   width: parent ? parent.width : Style.space(356)
   implicitHeight: Math.min(col.implicitHeight, Style.space(560))
   contentWidth: width
@@ -64,6 +94,7 @@ Flickable {
   clip: true
   boundsBehavior: Flickable.StopAtBounds
   ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+  TouchpadScroll { flickable: page }
 
   Column {
     id: col
@@ -128,8 +159,121 @@ Flickable {
           showGridLabels: true
         }
 
-        // Compact hardware vitals strip
+        // Compact hardware vitals strip (no duplicate % or disk info already shown below)
         Row {
+          visible: !page.gpu.available
+          width: parent.width
+          spacing: Style.space(5)
+          readonly property real tileW: Math.floor((width - spacing * 2) / 3)
+
+          Rectangle {
+            width: parent.tileW
+            height: Style.space(32)
+            radius: Math.min(theme.radius, Style.space(4))
+            color: Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.04)
+            border.width: 1
+            border.color: theme.cardBorder
+
+            Column {
+              anchors.centerIn: parent
+              width: parent.width - Style.space(10)
+              spacing: 1
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: "TEMP"
+                color: theme.subtleFg
+                font.family: theme.uiFontFamily
+                font.pixelSize: Style.font.caption - 2
+                font.weight: Font.Bold
+                font.letterSpacing: 0.5
+              }
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: Number(page.cpu.temp || 0) > 0 ? (Math.round(Number(page.cpu.temp)) + "°C") : "—"
+                color: Number(page.cpu.temp || 0) >= 80 ? theme.urgent : theme.fg
+                font.family: theme.fontFamily
+                font.pixelSize: Style.font.caption - 1
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+              }
+            }
+          }
+
+          Rectangle {
+            width: parent.tileW
+            height: Style.space(32)
+            radius: Math.min(theme.radius, Style.space(4))
+            color: Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.04)
+            border.width: 1
+            border.color: theme.cardBorder
+
+            Column {
+              anchors.centerIn: parent
+              width: parent.width - Style.space(10)
+              spacing: 1
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: "CLOCK"
+                color: theme.subtleFg
+                font.family: theme.uiFontFamily
+                font.pixelSize: Style.font.caption - 2
+                font.weight: Font.Bold
+                font.letterSpacing: 0.5
+              }
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: Number(page.cpu.freqGhz || 0) > 0 ? (Number(page.cpu.freqGhz).toFixed(2) + " GHz") : "—"
+                color: theme.fg
+                font.family: theme.fontFamily
+                font.pixelSize: Style.font.caption - 1
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+              }
+            }
+          }
+
+          Rectangle {
+            width: parent.tileW
+            height: Style.space(32)
+            radius: Math.min(theme.radius, Style.space(4))
+            color: Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.04)
+            border.width: 1
+            border.color: theme.cardBorder
+
+            Column {
+              anchors.centerIn: parent
+              width: parent.width - Style.space(10)
+              spacing: 1
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: "LOAD"
+                color: theme.subtleFg
+                font.family: theme.uiFontFamily
+                font.pixelSize: Style.font.caption - 2
+                font.weight: Font.Bold
+                font.letterSpacing: 0.5
+              }
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: Number(page.cpu.load1 || 0).toFixed(2)
+                color: page.cores.length > 0 && Number(page.cpu.load1 || 0) >= page.cores.length ? theme.urgent : theme.fg
+                font.family: theme.fontFamily
+                font.pixelSize: Style.font.caption - 1
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+              }
+            }
+          }
+        }
+
+        Row {
+          visible: !!page.gpu.available
           width: parent.width
           spacing: Style.space(6)
           readonly property real tileW: Math.floor((width - spacing) / 2)
@@ -163,7 +307,7 @@ Flickable {
 
                 Text {
                   textFormat: Text.PlainText
-                  text: "CPU " + Math.round(Number(page.cpu.percent || 0)) + "%"
+                  text: "CPU"
                   color: theme.fg
                   font.family: theme.fontFamily
                   font.pixelSize: Style.font.caption
@@ -183,7 +327,6 @@ Flickable {
           }
 
           Rectangle {
-            visible: !!page.gpu.available
             width: parent.tileW
             height: Style.space(34)
             radius: Math.min(theme.radius, Style.space(4))
@@ -212,7 +355,7 @@ Flickable {
 
                 Text {
                   textFormat: Text.PlainText
-                  text: "GPU " + Math.round(Number(page.gpu.percent || 0)) + "%"
+                  text: "GPU"
                   color: theme.fg
                   font.family: theme.fontFamily
                   font.pixelSize: Style.font.caption
@@ -263,10 +406,10 @@ Flickable {
           }
 
           Text {
-            visible: Number(page.cpu.freqGhz || 0) > 0
+            visible: page.cores.length > 0
             textFormat: Text.PlainText
-            text: Number(page.cpu.freqGhz || 0).toFixed(2) + " GHz"
-            color: theme.dimFg
+            text: "Peak " + page.peakCorePercent + "%"
+            color: page.peakCorePercent >= 90 ? theme.urgent : theme.dimFg
             font.family: theme.fontFamily
             font.pixelSize: Style.font.caption
           }
@@ -338,7 +481,247 @@ Flickable {
       }
     }
 
-    // --- 4. Memory & Storage Breakdown ---
+    // --- 4. Storage & Disk I/O (Throughput, Latency, IOPS, Busy%, Mounts) ---
+    BentoCard {
+      theme: page.theme
+      width: parent.width
+      implicitHeight: storageCol.implicitHeight + Style.space(20)
+      padding: Style.space(10)
+
+      Column {
+        id: storageCol
+        width: parent.width
+        spacing: Style.space(7)
+
+        RowLayout {
+          width: parent.width
+          spacing: Style.space(6)
+
+          Text {
+            textFormat: Text.PlainText
+            text: "STORAGE" + (page.disk.model ? (" · " + String(page.disk.model)) : "")
+            color: theme.dimFg
+            font.family: theme.uiFontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: Font.Bold
+            font.letterSpacing: 0.8
+            elide: Text.ElideRight
+            Layout.fillWidth: true
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: "R " + page.fmtNetRate(page.disk.readKbps !== undefined ? page.disk.readKbps : (Number(page.disk.readMbps || 0) * 1024))
+            color: theme.accent
+            font.family: theme.fontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: Font.Medium
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: "W " + page.fmtNetRate(page.disk.writeKbps !== undefined ? page.disk.writeKbps : (Number(page.disk.writeMbps || 0) * 1024))
+            color: theme.secondaryAccent
+            font.family: theme.fontFamily
+            font.pixelSize: Style.font.caption
+            font.weight: Font.Medium
+          }
+        }
+
+        MirrorSparkline {
+          theme: page.theme
+          width: parent.width
+          height: Style.space(50)
+          upHistory: root.sysDiskReadHistory
+          downHistory: root.sysDiskWriteHistory
+          historyVersion: root.sysHistoryVersion
+          softFloorKbps: 256.0
+        }
+
+        // 4-tile Disk I/O health strip: Latency, IOPS, Busy%, Temp (or Queue)
+        Row {
+          width: parent.width
+          spacing: Style.space(5)
+          readonly property real statW: Math.floor((width - spacing * 3) / 4)
+
+          Rectangle {
+            width: parent.statW
+            height: Style.space(32)
+            radius: Math.min(theme.radius, Style.space(4))
+            color: Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.04)
+            border.width: 1
+            border.color: theme.cardBorder
+
+            Column {
+              anchors.centerIn: parent
+              width: parent.width - Style.space(6)
+              spacing: 1
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: "LATENCY"
+                color: theme.subtleFg
+                font.family: theme.uiFontFamily
+                font.pixelSize: Style.font.caption - 2
+                font.weight: Font.Bold
+                font.letterSpacing: 0.5
+              }
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: page.fmtLatency(page.disk.latencyMs)
+                color: Number(page.disk.latencyMs || 0) >= 20 ? theme.urgent : theme.fg
+                font.family: theme.fontFamily
+                font.pixelSize: Style.font.caption - 1
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+              }
+            }
+          }
+
+          Rectangle {
+            width: parent.statW
+            height: Style.space(32)
+            radius: Math.min(theme.radius, Style.space(4))
+            color: Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.04)
+            border.width: 1
+            border.color: theme.cardBorder
+
+            Column {
+              anchors.centerIn: parent
+              width: parent.width - Style.space(6)
+              spacing: 1
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: "IOPS"
+                color: theme.subtleFg
+                font.family: theme.uiFontFamily
+                font.pixelSize: Style.font.caption - 2
+                font.weight: Font.Bold
+                font.letterSpacing: 0.5
+              }
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: page.fmtIops(page.disk.iops) + "/s"
+                color: theme.fg
+                font.family: theme.fontFamily
+                font.pixelSize: Style.font.caption - 1
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+              }
+            }
+          }
+
+          Rectangle {
+            width: parent.statW
+            height: Style.space(32)
+            radius: Math.min(theme.radius, Style.space(4))
+            color: Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.04)
+            border.width: 1
+            border.color: theme.cardBorder
+
+            Column {
+              anchors.centerIn: parent
+              width: parent.width - Style.space(6)
+              spacing: 1
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: "BUSY"
+                color: theme.subtleFg
+                font.family: theme.uiFontFamily
+                font.pixelSize: Style.font.caption - 2
+                font.weight: Font.Bold
+                font.letterSpacing: 0.5
+              }
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: Math.round(Number(page.disk.busyPercent || 0)) + "%"
+                color: Number(page.disk.busyPercent || 0) >= 85 ? theme.urgent : theme.fg
+                font.family: theme.fontFamily
+                font.pixelSize: Style.font.caption - 1
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+              }
+            }
+          }
+
+          Rectangle {
+            width: parent.statW
+            height: Style.space(32)
+            radius: Math.min(theme.radius, Style.space(4))
+            color: Qt.rgba(theme.fg.r, theme.fg.g, theme.fg.b, 0.04)
+            border.width: 1
+            border.color: theme.cardBorder
+
+            Column {
+              anchors.centerIn: parent
+              width: parent.width - Style.space(6)
+              spacing: 1
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: Number(page.disk.temp || 0) > 0 ? "TEMP" : "QUEUE"
+                color: theme.subtleFg
+                font.family: theme.uiFontFamily
+                font.pixelSize: Style.font.caption - 2
+                font.weight: Font.Bold
+                font.letterSpacing: 0.5
+              }
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: Number(page.disk.temp || 0) > 0
+                  ? (Math.round(Number(page.disk.temp)) + "°C")
+                  : String(Math.round(Number(page.disk.queueDepth || 0)))
+                color: Number(page.disk.temp || 0) >= 70 ? theme.urgent : theme.fg
+                font.family: theme.fontFamily
+                font.pixelSize: Style.font.caption - 1
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+              }
+            }
+          }
+        }
+
+        // Mounted partitions / filesystems
+        Repeater {
+          model: page.diskMountsCount
+          delegate: MetricBar {
+            required property int index
+            readonly property var mnt: index < page.diskMountsCount ? page.diskMounts[index] : ({})
+            readonly property string mntPath: String(mnt.mount || "/")
+            readonly property string fsStr: mnt.fsType ? String(mnt.fsType) : ""
+            theme: page.theme
+            width: parent.width
+            label: mntPath === "/" ? "/ root" : mntPath
+            labelWidth: Style.space(68)
+            valueWidth: Style.space(126)
+            percent: Number(mnt.percent || 0)
+            valueText: page.fmtGbPair(mnt.usedGb, mnt.totalGb, Number(mnt.totalGb || 0) < 10 ? 1 : 0)
+              + (fsStr !== "" ? (" · " + fsStr) : "")
+            hot: Number(mnt.percent || 0) >= 90
+          }
+        }
+
+        MetricBar {
+          visible: page.diskMountsCount === 0
+          theme: page.theme
+          width: parent.width
+          label: "DISK"
+          labelWidth: Style.space(68)
+          valueWidth: Style.space(126)
+          percent: Number(page.disk.percent || 0)
+          valueText: page.fmtGbPair(page.disk.usedGb, page.disk.totalGb, 0)
+          hot: Number(page.disk.percent || 0) >= 90
+        }
+      }
+    }
+
+    // --- 5. Memory Breakdown ---
     BentoCard {
       theme: page.theme
       width: parent.width
@@ -356,7 +739,7 @@ Flickable {
 
           Text {
             textFormat: Text.PlainText
-            text: root.tr("sys.memoryStorage")
+            text: "MEMORY"
             color: theme.dimFg
             font.family: theme.uiFontFamily
             font.pixelSize: Style.font.caption
@@ -366,8 +749,9 @@ Flickable {
           }
 
           Text {
+            visible: Number(page.ram.cachedGb || 0) > 0
             textFormat: Text.PlainText
-            text: "R " + Number(page.disk.readMbps || 0).toFixed(1) + " · W " + Number(page.disk.writeMbps || 0).toFixed(1) + " MB/s"
+            text: Number(page.ram.cachedGb || 0).toFixed(1) + "G cached"
             color: theme.subtleFg
             font.family: theme.fontFamily
             font.pixelSize: Style.font.caption - 1
@@ -378,7 +762,7 @@ Flickable {
           theme: page.theme
           width: parent.width
           label: "RAM"
-          labelWidth: Style.space(38)
+          labelWidth: Style.space(42)
           valueWidth: Style.space(90)
           percent: Number(page.ram.percent || 0)
           secondaryPercent: Number(page.ram.cachedPercent || 0)
@@ -391,22 +775,11 @@ Flickable {
           theme: page.theme
           width: parent.width
           label: "VRAM"
-          labelWidth: Style.space(38)
+          labelWidth: Style.space(42)
           valueWidth: Style.space(90)
           percent: Number(page.gpu.vramPercent || 0)
           valueText: page.fmtGbPair(page.gpu.vramUsedGb, page.gpu.vramTotalGb, 1)
           hot: Number(page.gpu.vramPercent || 0) >= 90
-        }
-
-        MetricBar {
-          theme: page.theme
-          width: parent.width
-          label: "DISK"
-          labelWidth: Style.space(38)
-          valueWidth: Style.space(90)
-          percent: Number(page.disk.percent || 0)
-          valueText: page.fmtGbPair(page.disk.usedGb, page.disk.totalGb, 0)
-          hot: Number(page.disk.percent || 0) >= 90
         }
       }
     }
